@@ -697,6 +697,24 @@ describe("Signaling session recovery", () => {
         expect(gateway.clients).toHaveLength(1);
       });
 
+      test("R-14 a retry that gets through one second before the window ends is not failed when it ends: the bound stops at the setup answer", async () => {
+        const outcome = await connectPending();
+        await failRetriesFor(W - P, outcome);
+
+        gateway.clients[0].open();
+        await flush();
+        gateway.clients[0].emit("ready", { endpointId: "e-1" });
+        await flush();
+        expect((signaling as any).setupRetryTimer).toBeUndefined();
+        await jest.advanceTimersByTimeAsync(2 * W);
+
+        expect(outcome()).toEqual({ value: undefined });
+        expect(fatalErrors()).toHaveLength(0);
+        expect(eventNames()).toEqual(["init", "ready"]);
+        expect(gateway.clients[0].closed).toBe(false);
+        expect(gateway.clients).toHaveLength(1);
+      });
+
       test("R-14 the first socket never opens for the whole window: connect() rejects once, and the retries stop", async () => {
         const outcome = await connectPending();
         await failRetriesFor(W + 5 * P, outcome);
