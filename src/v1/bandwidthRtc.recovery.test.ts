@@ -584,7 +584,11 @@ describe("bandwidthRtcV1 session recovery", () => {
       subscribing.endCall("call-1");
       expect(unavailable.mock.calls.map(([event]) => event.mediaStream)).toEqual([call1]);
 
-      await reoffer([{ streamId: "call-2", trackId: "track-old", mid: "1", reuse: true }], { "t-2": { from: "+15550002222" } });
+      // The details come under the stream id: the receiver's track keeps the old id, and finding the
+      // offered track id through the offer's SDP is covered by the caller-details tests
+      mockGateway.reofferTracks = [{ streamId: "call-2", trackId: "track-old", mid: "1", reuse: true }];
+      lastClient().emit("sdpOffer", { sdpOffer: "v=0 subscribe-reoffer", sdpRevision: ++revision, streamMetadata: { "call-2": { from: "+15550002222" } } });
+      await flush();
       expect(available).toHaveBeenCalledTimes(2);
       const call2 = appStreamOf(1);
       expect(call2.id).toBe("call-2");

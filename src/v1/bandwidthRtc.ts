@@ -21,6 +21,7 @@ import {
 import { DiagnosticsBatcher } from "./diagnostics";
 import { RemoteStreams } from "./remoteStreams";
 import Signaling from "./signaling";
+import { OfferedTrack, offeredTracksByMid } from "./offeredTracks";
 import {
   CallStatsSnapshot,
   CodecPreferences,
@@ -199,6 +200,10 @@ export class BandwidthRtc {
   private subscribeTrackMetadata: Map<string, TrackMetadata> = new Map();
   // The same details keyed by stream id, from gateways that send streamMetadata; looked up first
   private subscribeStreamMetadata: Map<string, TrackMetadata> = new Map();
+
+  // The stream and track each m-section of the subscribe offer being applied carries, by mid: the
+  // track id the gateway keyed a call's details by, which a reused receiver's track does not have
+  private offeredSubscribeTracks: Map<string, OfferedTrack> = new Map();
 
   // onStreamAvailable announcements of calls first offered while the session is being recovered,
   // keyed by stream id, in arrival order. The offer itself is applied and answered when it arrives;
@@ -1164,6 +1169,7 @@ export class BandwidthRtc {
         // Stash per-track caller identity before applying the offer: setRemoteDescription
         // can fire ontrack synchronously, and the handler looks the metadata up by track id.
         this.stashCallDetails(subscribeSdpOffer);
+        this.offeredSubscribeTracks = offeredTracksByMid(remoteSdpOffer);
 
         await this.stashPreRenegotiationCallStats();
 
@@ -1346,6 +1352,7 @@ export class BandwidthRtc {
     // The subscribe offer of this answer can carry the details of calls it offers: a call that came
     // in while the session was being recovered, or one waiting at the first connect
     this.stashCallDetails(setMediaPreferencesResponse.subscribeSdpOffer);
+    this.offeredSubscribeTracks = offeredTracksByMid(setMediaPreferencesResponse.subscribeSdpOffer?.sdpOffer);
 
     const publishOnTrackHandler = (event: RTCTrackEvent) => {
       logger.debug("publish ontrack event", event);
@@ -1449,19 +1456,7 @@ export class BandwidthRtc {
         }
         return;
       }
-      // The stream id names this call alone, so its entry wins; each entry is used once
-      let metadata = this.subscribeStreamMetadata.get(stream.id) ?? this.subscribeTrackMetadata.get(track.id);
-      this.subscribeStreamMetadata.delete(stream.id);
-      if (metadata) {
-        this.subscribeTrackMetadata.delete(track.id);
-      } else if (this.subscribeTrackMetadata.size === 1) {
-        // The offer's msid track id normally equals the browser's track.id, but
-        // guard against a browser that rewrites it: a call adds exactly one track
-        // and rides exactly one metadata entry, so the sole pending entry is ours.
-        const [onlyTrackId] = this.subscribeTrackMetadata.keys();
-        metadata = this.subscribeTrackMetadata.get(onlyTrackId);
-        this.subscribeTrackMetadata.delete(onlyTrackId);
-      }
+      const metadata = this.takeTrackMetadata(stream, track, event.transceiver?.mid);
       const wasIdle = this.activeCallStreamIds.size === 0;
       this.activeCallStreamIds.add(stream.id);
       if (wasIdle) {
@@ -1699,6 +1694,29 @@ export class BandwidthRtc {
     } else {
       logger.error("Unhandled SDK error (no onError handler registered)", error);
     }
+  }
+
+  /**
+   * The details the gateway sent for the call ontrack reports, taken out of the pending ones.
+   * 1. streamMetadata under the stream id, from gateways that send it: the stream id names this call
+   *    alone.
+   * 2. trackMetadata under the id of the track the gateway offers, which the offer's a=msid for this
+   *    m-section gives.
+   * 3. trackMetadata under the receiver's own track id. It is that same id unless the browser reused
+   *    the receiver of an earlier call, which keeps the earlier id, so it comes last: a stale entry
+   *    under it would be the earlier call's.
+   * Every entry that names this call is cleared, so nothing of it stays pending.
+   */
+  private takeTrackMetadata(stream: MediaStream, track: MediaStreamTrack, mid: string | null | undefined): TrackMetadata | undefined {
+    const offered = mid != null ? this.offeredSubscribeTracks.get(mid) : undefined;
+    const trackKeys = [offered?.streamId === stream.id ? offered.trackId : undefined, track.id].filter((key): key is string => key !== undefined);
+    const trackKey = trackKeys.find((candidate) => this.subscribeTrackMetadata.has(candidate));
+    const metadata = this.subscribeStreamMetadata.get(stream.id) ?? (trackKey !== undefined ? this.subscribeTrackMetadata.get(trackKey) : undefined);
+    this.subscribeStreamMetadata.delete(stream.id);
+    if (metadata) {
+      trackKeys.forEach((candidate) => this.subscribeTrackMetadata.delete(candidate));
+    }
+    return metadata;
   }
 
   // Throws PeerBuildAbandoned when the socket a build was started for is no longer the session's
