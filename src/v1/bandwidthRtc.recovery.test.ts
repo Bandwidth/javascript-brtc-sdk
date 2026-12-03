@@ -606,6 +606,77 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(lastClient().calls[0].params.subscribeStreams).toEqual([{ streamId: "call-2", mid: "1" }]);
     });
 
+    describe("R-100 (b) a call the recovery brought back, then removed by the next offer of the same rebuild, ended", () => {
+      // The recovery's offer brings call 1 back on the new peers, which are still connecting; the next
+      // offer on the recovery socket removes call 1 and adds call 2. Then the peers connect.
+      // onUnavailable runs inside the app's onStreamUnavailable, after it is logged
+      async function bringBackThenRemove(onUnavailable: () => void = () => undefined) {
+        const log: string[] = [];
+        available.mockImplementation((event: any) => log.push(`available ${event.mediaStream.id}`));
+        unavailable.mockImplementation((event: any) => {
+          log.push(`unavailable ${event.mediaStream.id}`);
+          onUnavailable();
+        });
+        recovered.mockImplementation((event: any) => log.push(`recovered ${event.streamId}`));
+        brtc.onReconnected(() => log.push("reconnected"));
+        mockGateway.peerState = "connecting";
+        mockGateway.subscribeTracks = [{ streamId: "call-1", trackId: "track-new", mid: "1" }];
+        await loseAndRecover();
+        expect((brtc as any).signaling.isRebuilding).toBe(true);
+
+        await reoffer([{ streamId: "call-2", trackId: "t-2", mid: "2" }], { "t-2": { from: "+15550002222" } });
+        currentPeers()[1].endCall("call-1");
+        await flush();
+        return {
+          log,
+          complete: async () => {
+            for (const pc of currentPeers()) {
+              await pc.setState("connected");
+            }
+            await flush();
+          },
+        };
+      }
+
+      test("R-100 (b) its streamUnavailable comes in the completion batch, before onReconnected, with no streamRecovered; an action made inside it is sent", async () => {
+        let fromUnavailable: Promise<{ value?: any; error?: any }> | undefined;
+        const { log, complete } = await bringBackThenRemove(() => {
+          fromUnavailable = settled(brtc.requestOutboundConnection("+15557654321", EndpointType.PHONE_NUMBER));
+        });
+        expect(log).toEqual([]);
+
+        await complete();
+
+        expect(log).toEqual(["unavailable call-1", "reconnected", "available call-2"]);
+        expect(await fromUnavailable).toEqual({ value: { accepted: true } });
+        expect((brtc as any).remoteStreams.holdsStream("call-1")).toBe(false);
+      });
+
+      test("R-100 (b) R-132 a throwing onStreamUnavailable for it does not skip onReconnected or the new call", async () => {
+        const { log, complete } = await bringBackThenRemove(() => {
+          throw new Error("application bug");
+        });
+
+        await complete();
+
+        expect(log).toEqual(["unavailable call-1", "reconnected", "available call-2"]);
+      });
+
+      test("R-100 (b) R-122 the recovery then fails: its streamUnavailable comes once, before the terminal error", async () => {
+        const { log } = await bringBackThenRemove();
+        await currentPeers()[1].setState("failed");
+        await jest.advanceTimersByTimeAsync(P);
+        for (let i = 0; i <= W / P + 2 && onError.mock.calls.length === 0; i++) {
+          lastClient().fail("network down");
+          await jest.advanceTimersByTimeAsync(P);
+        }
+
+        expect(log).toEqual(["unavailable call-1"]);
+        expect(unavailable.mock.invocationCallOrder[0]).toBeLessThan(onError.mock.invocationCallOrder[0]);
+        expect(onError).toHaveBeenCalledTimes(1);
+      });
+    });
+
     test("R-100 a subscribe re-offer that arrives while the recovered session's subscribing connection is still being set up is applied to it once it is", async () => {
       mockGateway.subscribeTracks = [{ streamId: "call-1", trackId: "track-new", mid: "1" }];
       mockGateway.held.add("answerSdp:subscribe");

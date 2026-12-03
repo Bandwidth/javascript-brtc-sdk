@@ -214,6 +214,10 @@ export class BandwidthRtc {
   // application asks for is kept.
   private heldAnnouncements: Map<string, RtcStream> = new Map();
 
+  // Call streams the application holds that ended while the session was being recovered; their
+  // onStreamUnavailable comes with the recovery's outcome (the completion batch or the terminal end)
+  private endedDuringRecovery: MediaStream[] = [];
+
   /**
    * Construct a new instance of BandwidthRtc
    * @param logLevel desired log level for logs that will appear in the browser's console, optional
@@ -238,6 +242,7 @@ export class BandwidthRtc {
       // A later session must not offer these to the gateway as streams to recover
       this.remoteStreams.clear();
       this.heldAnnouncements.clear();
+      this.endedDuringRecovery = [];
     });
     // Fired once per loss, when the recovery starts; a failed attempt of the same recovery does not fire it again
     this.signaling.on("connectionLost", () => {
@@ -862,6 +867,7 @@ export class BandwidthRtc {
     this.closeRetainedSubscribingPeers();
     this.remoteStreams.clear();
     this.heldAnnouncements.clear();
+    this.endedDuringRecovery = [];
     // While reconnecting, signaling sends the leave once the session is back. A peer-connection
     // build still running stops, because the socket it was started for is dropped here.
     this.signaling.disconnect();
@@ -935,8 +941,11 @@ export class BandwidthRtc {
     // A call first offered during the failed recovery was never announced, so it gets no end either
     const held = this.heldAnnouncements;
     this.heldAnnouncements = new Map();
+    // Calls that ended during the failed recovery are reported first, then every call still held
+    const ended = [...this.endedDuringRecovery, ...this.remoteStreams.endAll()];
+    this.endedDuringRecovery = [];
     const disconnects = this.disconnects;
-    for (const appStream of this.remoteStreams.endAll()) {
+    for (const appStream of ended) {
       if (this.disconnects !== disconnects) {
         return;
       }
@@ -1259,8 +1268,11 @@ export class BandwidthRtc {
     // recovered for the application, which has not heard of it yet
     const held = this.heldAnnouncements;
     this.heldAnnouncements = new Map();
+    // Streams that ended while the session was being recovered, then those that did not come back
+    const ended = [...this.endedDuringRecovery, ...lost];
+    this.endedDuringRecovery = [];
     const disconnects = this.disconnects;
-    for (const appStream of lost) {
+    for (const appStream of ended) {
       if (this.disconnects !== disconnects) {
         return;
       }
@@ -1427,6 +1439,14 @@ export class BandwidthRtc {
           }
           if (this.heldAnnouncements.delete(appStream.id)) {
             logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
+            return;
+          }
+          if (this.signaling.isRecovering) {
+            // A call the application holds ended while the session is being recovered, for example
+            // one the recovery brought back and the next offer then removed: it is reported with the
+            // rest of the recovery's outcome, at its completion or at the session's terminal end
+            logger.info(`Call stream ${appStream.id} ended during the recovery`);
+            this.endedDuringRecovery.push(appStream);
             return;
           }
           logger.debug("onStreamUnavailable", stream.id);
