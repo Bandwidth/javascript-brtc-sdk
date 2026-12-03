@@ -23,13 +23,18 @@ jest.mock("./rpcClient", () => {
     url: string;
     options: any;
     private pending: ((error: Error) => void)[] = [];
+    // Whether the client would still retry by itself, as rpc-websockets' reconnect does
+    autoReconnect: boolean;
     constructor(url: string, options: any) {
       super();
       this.url = url;
       this.options = options;
+      this.autoReconnect = Boolean(options?.reconnect);
       gateway.clients.push(this);
     }
-    setAutoReconnect() {}
+    setAutoReconnect(value: boolean) {
+      this.autoReconnect = value;
+    }
     close() {
       this.closed = true;
       this.ready = false;
@@ -627,16 +632,6 @@ describe("Signaling session recovery", () => {
         expectFailedOnce();
       });
 
-      test("R-14 the socket never opened: connect() rejects", async () => {
-        const outcome = await connectUnanswered();
-
-        gateway.clients[0].drop(1006);
-        await jest.advanceTimersByTimeAsync(W);
-
-        expect(outcome()?.error).toMatchObject({ terminal: true, code: BandwidthRtcErrorCode.CONNECT_FAILED });
-        expectFailedOnce();
-      });
-
       test("R-14 the gateway's ready came before the setMediaPreferences answer, so connect() has resolved: the failure is the one terminal error", async () => {
         const outcome = await connectUnanswered();
         gateway.clients[0].open();
@@ -650,6 +645,126 @@ describe("Signaling session recovery", () => {
         await jest.advanceTimersByTimeAsync(W);
 
         expectFailedOnce();
+      });
+    });
+
+    describe("R-14 before the setup is answered, the client's own retry (a socket that never opens, or a 1001 close) runs for at most recoveryWindowMs", () => {
+      // connect() whose first socket has not opened yet; how the call settled, if it has. The real client
+      // reports a socket that never opens with an error event and no close, and retries every second by
+      // itself on the same client object: a test drives that with fail() and, for a retry that gets
+      // through, open() on the same client.
+      async function connectPending() {
+        signaling.disconnect();
+        gateway.clients.length = 0;
+        events.length = 0;
+        let outcome: { value?: any; error?: any } | undefined;
+        signaling.connect({ endpointToken: "secret-token" }, { websocketUrl: "wss://gw.test/endpoints" }).then(
+          (value) => (outcome = { value }),
+          (error) => (outcome = { error }),
+        );
+        return () => outcome;
+      }
+      // The client's retries until the test's limit, one a second, each failing before it opens
+      async function failRetriesFor(ms: number, outcome: () => any) {
+        for (let waited = 0; waited < ms && outcome() === undefined; waited += P) {
+          gateway.clients[0].fail("connect ECONNREFUSED");
+          await jest.advanceTimersByTimeAsync(P);
+        }
+      }
+      const expectFailedOnce = (outcome: () => any) => {
+        expect(outcome()?.error).toMatchObject({ terminal: true, code: BandwidthRtcErrorCode.CONNECT_FAILED });
+        expect(fatalErrors()).toHaveLength(1);
+        expect(eventNames()).toEqual(["fatalError", "disconnected"]);
+        // The retries stop: the client may not retry, and an open it reported anyway reaches nothing
+        expect(gateway.clients).toHaveLength(1);
+        expect(gateway.clients[0].autoReconnect).toBe(false);
+        expect(gateway.clients[0].listenerCount("open")).toBe(0);
+        expect(signaling.isRecovering).toBe(false);
+      };
+
+      test("R-14 the first socket never opens, then a retry inside the window gets through: connect() resolves, as on main", async () => {
+        const outcome = await connectPending();
+        await failRetriesFor(W - 5 * P, outcome);
+        expect(outcome()).toBeUndefined();
+
+        gateway.clients[0].open();
+        await flush();
+        gateway.clients[0].emit("ready", { endpointId: "e-1" });
+        await flush();
+
+        expect(outcome()).toEqual({ value: undefined });
+        expect(eventNames()).toEqual(["init", "ready"]);
+        expect(gateway.clients).toHaveLength(1);
+      });
+
+      test("R-14 a retry that gets through one second before the window ends is not failed when it ends: the bound stops at the setup answer", async () => {
+        const outcome = await connectPending();
+        await failRetriesFor(W - P, outcome);
+
+        gateway.clients[0].open();
+        await flush();
+        gateway.clients[0].emit("ready", { endpointId: "e-1" });
+        await flush();
+        expect((signaling as any).setupRetryTimer).toBeUndefined();
+        await jest.advanceTimersByTimeAsync(2 * W);
+
+        expect(outcome()).toEqual({ value: undefined });
+        expect(fatalErrors()).toHaveLength(0);
+        expect(eventNames()).toEqual(["init", "ready"]);
+        expect(gateway.clients[0].closed).toBe(false);
+        expect(gateway.clients).toHaveLength(1);
+      });
+
+      test("R-14 the first socket never opens for the whole window: connect() rejects once, and the retries stop", async () => {
+        const outcome = await connectPending();
+        await failRetriesFor(W + 5 * P, outcome);
+        await jest.advanceTimersByTimeAsync(W);
+
+        expectFailedOnce(outcome);
+      });
+
+      test("R-14 a 1001 close before the setup is answered, then a retry inside the window gets through: connect() resolves, as on main", async () => {
+        const outcome = await connectPending();
+        gateway.answer = (method) => (method === "setMediaPreferences" ? undefined : Promise.resolve({}));
+        gateway.clients[0].open();
+        await flush();
+        gateway.clients[0].drop(1001);
+        gateway.answer = () => Promise.resolve({});
+        await failRetriesFor(10 * P, outcome);
+
+        gateway.clients[0].open();
+        await flush();
+        gateway.clients[0].emit("ready", { endpointId: "e-1" });
+        await flush();
+
+        expect(outcome()).toEqual({ value: undefined });
+        expect(eventNames()).toEqual(["init", "ready"]);
+      });
+
+      test("R-14 a 1001 close before the setup is answered, then no retry gets through for the whole window: connect() rejects once, and the retries stop", async () => {
+        const outcome = await connectPending();
+        gateway.answer = (method) => (method === "setMediaPreferences" ? undefined : Promise.resolve({}));
+        gateway.clients[0].open();
+        await flush();
+        gateway.clients[0].drop(1001);
+        await failRetriesFor(W + 5 * P, outcome);
+        await jest.advanceTimersByTimeAsync(W);
+
+        expectFailedOnce(outcome);
+      });
+
+      test("R-14 disconnect() during the retries stops them; connect() stays unsettled and nothing is reported, as on main", async () => {
+        const outcome = await connectPending();
+        await failRetriesFor(3 * P, outcome);
+
+        signaling.disconnect();
+        await jest.advanceTimersByTimeAsync(2 * W);
+
+        expect(outcome()).toBeUndefined();
+        expect(fatalErrors()).toHaveLength(0);
+        expect(gateway.clients).toHaveLength(1);
+        expect(gateway.clients[0].autoReconnect).toBe(false);
+        expect(gateway.clients[0].listenerCount("open")).toBe(0);
       });
     });
 
