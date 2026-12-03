@@ -122,6 +122,9 @@ class Signaling extends EventEmitter {
   // The connect() call still waiting for the gateway's first ready on its socket. A loss after the
   // setup is answered and before that ready is a recovery, and this call then settles with it.
   private connectWaiter?: { resolve: () => void; reject: (error: Error) => void };
+  // Ends connect()'s own retries before the setup is answered once recoveryWindowMs has passed
+  // since the first of them failed
+  private setupRetryTimer?: ReturnType<typeof setTimeout>;
   // Supplies the stream ids recoverSession carries; set by the owner of the peer connections
   private recoverSessionParams: () => RecoverSessionParams = () => ({ publishStreamIds: [], subscribeStreams: [] });
 
@@ -201,6 +204,40 @@ class Signaling extends EventEmitter {
 
       this.forwardGatewayEvents(ws);
 
+      // Before the setup is answered, the websocket client retries by itself, every second, a socket
+      // that never opened or one the gateway closed with 1001, as on main. It may do so for
+      // recoveryWindowMs (the same window a recovery uses) from the first failure. A retry whose
+      // socket is open when the window ends goes on; otherwise connect() fails once and the retries
+      // stop (closing the socket turns them off).
+      const windowMs = rtcOptions.recoveryWindowMs ?? DEFAULT_RECOVERY_WINDOW_MS;
+      let setupRetryDeadline: number | undefined;
+      let lastSetupFailure = "";
+      const setupRetryFailed = (reason: string) => {
+        lastSetupFailure = reason;
+        if (setupRetryDeadline !== undefined && Date.now() >= setupRetryDeadline) {
+          failSession(
+            new BandwidthRtcError(`Could not connect within ${windowMs}ms: ${reason}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }),
+          );
+          return;
+        }
+        if (setupRetryDeadline !== undefined) {
+          return;
+        }
+        setupRetryDeadline = Date.now() + windowMs;
+        this.setupRetryTimer = setTimeout(() => {
+          this.setupRetryTimer = undefined;
+          if (this.ws !== ws || this.state !== "connecting" || this.socketOpen) {
+            return;
+          }
+          failSession(
+            new BandwidthRtcError(`Could not connect within ${windowMs}ms: ${lastSetupFailure}`, {
+              code: BandwidthRtcErrorCode.CONNECT_FAILED,
+              terminal: true,
+            }),
+          );
+        }, windowMs);
+      };
+
       ws.on("open", async () => {
         logger.debug("Websocket open");
         const isReconnect = hasConnectedOnce;
@@ -268,6 +305,10 @@ class Signaling extends EventEmitter {
         if (this.pingInterval) {
           clearInterval(this.pingInterval);
         }
+        // Before the setup is answered: a socket that failed to open, which the client retries
+        if (this.state === "connecting") {
+          setupRetryFailed(`websocket error: ${error?.message}`);
+        }
       });
 
       ws.on("close", (code: number) => {
@@ -278,11 +319,13 @@ class Signaling extends EventEmitter {
         }
         // Before the gateway has answered the setup this is a connect failure: connect() fails once,
         // with no recovery and no retry of our own; the application decides. 1001 still lets
-        // rpc-websockets retry, as on main.
+        // rpc-websockets retry, as on main, within the window above.
         if (this.pingInterval) {
           clearInterval(this.pingInterval);
         }
-        if (!RETRY_CLOSE_CODES.has(code)) {
+        if (RETRY_CLOSE_CODES.has(code)) {
+          setupRetryFailed(`websocket closed with code ${code}`);
+        } else {
           // rpc-websockets schedules its own reconnect synchronously, before it
           // fires the "close" event we're handling here, so setAutoReconnect(false)
           // alone is too late — the pending timer has to be cleared directly.
@@ -410,6 +453,7 @@ class Signaling extends EventEmitter {
 
   /** The gateway accepted the session on this socket. From here a lost socket is recovered. */
   private sessionEstablished(ws: JsonRpcClient) {
+    this.clearSetupRetryTimer();
     this.state = "connected";
     this.watchSocket(ws);
   }
@@ -751,6 +795,7 @@ class Signaling extends EventEmitter {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = undefined;
     }
+    this.clearSetupRetryTimer();
     this.state = "idle";
     this.leaveRequested = false;
     this.isReady = false;
@@ -829,6 +874,13 @@ class Signaling extends EventEmitter {
 
   // rpc-websockets clears its ready flag synchronously when the socket closes, but only
   // emits "close" on the next tick, so anything sent from the close handler would fail.
+  private clearSetupRetryTimer() {
+    if (this.setupRetryTimer) {
+      clearTimeout(this.setupRetryTimer);
+      this.setupRetryTimer = undefined;
+    }
+  }
+
   private get socketOpen(): boolean {
     return Boolean((this.ws as any)?.ready);
   }
