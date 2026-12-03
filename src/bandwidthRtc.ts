@@ -17,7 +17,7 @@ import {
 import logger, { LogLevel } from "./logging";
 
 import { BandwidthRtc as BandwidthRtcV1 } from "./v1/bandwidthRtc";
-import { CallStatsSnapshot, CodecPreferences, ReadyMetadata } from "./v1/types";
+import { CallStatsSnapshot, CodecPreferences, ReadyMetadata, StreamRecoveredEvent } from "./v1/types";
 
 class BandwidthRtc {
   // Event handlers
@@ -25,6 +25,10 @@ class BandwidthRtc {
   private streamUnavailableHandler?: { (event: RtcStream): void };
   private readyHandler?: { (readyMetadata: ReadyMetadata): void };
   private dtmfSentHandler?: DtmfSentHandler;
+  private errorHandler?: { (error: Error): void };
+  private streamRecoveredHandler?: { (event: StreamRecoveredEvent): void };
+  private reconnectingHandler?: { (): void };
+  private reconnectedHandler?: { (): void };
 
   private logLevel?: LogLevel;
   private delegate?: BandwidthRtcV1;
@@ -87,6 +91,22 @@ class BandwidthRtc {
       this.delegate!.onDtmfSent(this.dtmfSentHandler);
     }
 
+    if (this.errorHandler) {
+      this.delegate!.onError(this.errorHandler);
+    }
+
+    if (this.streamRecoveredHandler) {
+      this.delegate!.onStreamRecovered(this.streamRecoveredHandler);
+    }
+
+    if (this.reconnectingHandler) {
+      this.delegate!.onReconnecting(this.reconnectingHandler);
+    }
+
+    if (this.reconnectedHandler) {
+      this.delegate!.onReconnected(this.reconnectedHandler);
+    }
+
     return this.delegate!.connect(authParams, options);
   }
 
@@ -101,7 +121,8 @@ class BandwidthRtc {
   }
 
   /**
-   * Set the function that will be called when a subscribed stream becomes available
+   * Set the function that will be called when a subscribed stream becomes available. A call first
+   * offered while the session reconnects is announced once it has reconnected, after onReconnected.
    * @param callback callback function
    */
   onStreamAvailable(callback: { (event: RtcStream): void }): void {
@@ -142,6 +163,65 @@ class BandwidthRtc {
     this.dtmfSentHandler = callback;
     if (this.delegate) {
       this.delegate.onDtmfSent(callback);
+    }
+  }
+
+  /**
+   * Set the function that will be called when the session ends without the application asking:
+   * the connection was lost and could not be re-established. Call streams have already been
+   * reported on onStreamUnavailable. Also called for errors that leave the session unusable,
+   * such as a failure to republish media after a reconnect.
+   * @param callback callback function
+   */
+  onError(callback: { (error: Error): void }): void {
+    this.errorHandler = callback;
+    if (this.delegate) {
+      this.delegate.onError(callback);
+    }
+  }
+
+  /**
+   * Set the function that will be called when a call stream survived a lost connection. The
+   * MediaStream the application received on onStreamAvailable stays valid: the SDK swaps the
+   * new remote tracks into it. Remote track ids change; the event maps old ids to new ones.
+   * @param callback callback function
+   */
+  onStreamRecovered(callback: { (event: StreamRecoveredEvent): void }): void {
+    this.streamRecoveredHandler = callback;
+    if (this.delegate) {
+      this.delegate.onStreamRecovered(callback);
+    }
+  }
+
+  /**
+   * Set the function that will be called when the session's connection is lost and the SDK starts
+   * reconnecting it. Called once per loss, however many attempts the reconnect takes. Until the
+   * session has reconnected, every action (hang-up, accept, decline, outbound request, publish)
+   * fails at once with the "Not connected: recovering" error. Not called after disconnect().
+   *
+   * The session "reconnects" (onReconnecting, onReconnected); a call stream "is recovered"
+   * (onStreamRecovered).
+   * @param callback callback function
+   */
+  onReconnecting(callback: { (): void }): void {
+    this.reconnectingHandler = callback;
+    if (this.delegate) {
+      this.delegate.onReconnecting(callback);
+    }
+  }
+
+  /**
+   * Set the function that will be called once the session has reconnected after onReconnecting,
+   * also when no call stream survived the outage. By then each call stream that ended during the
+   * outage has had its onStreamUnavailable and each that survived its onStreamRecovered; actions
+   * made from here on are sent. If the session cannot be reconnected, this is not called: onError
+   * reports the terminal error instead. Not called after disconnect().
+   * @param callback callback function
+   */
+  onReconnected(callback: { (): void }): void {
+    this.reconnectedHandler = callback;
+    if (this.delegate) {
+      this.delegate.onReconnected(callback);
     }
   }
 

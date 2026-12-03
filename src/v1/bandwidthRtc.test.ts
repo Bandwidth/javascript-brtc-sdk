@@ -9,6 +9,10 @@ jest.mock("./signaling", () => {
     on: jest.fn(),
     connect: jest.fn().mockResolvedValue(undefined),
     disconnect: jest.fn(),
+    setRecoverSessionParams: jest.fn(),
+    reportConnectionLost: jest.fn(),
+    isRecovering: false,
+    socketId: 0,
   }));
 });
 
@@ -793,7 +797,7 @@ describe("bandwidthRtcV1 init reconnect replay", () => {
       order.push(`start-${n}`);
       await new Promise((resolve) => setTimeout(resolve, 10));
       order.push(`end-${n}`);
-      return { connectionState: "connected", close: jest.fn() };
+      return { connectionState: "connected", close: jest.fn(), getReceivers: () => [] };
     });
     jest.spyOn(brtc as any, "addStreamToPublishingPeerConnection").mockImplementation(() => {});
     jest.spyOn(brtc as any, "offerPublishSdp").mockResolvedValue(undefined);
@@ -982,7 +986,7 @@ describe("bandwidthRtcV1 init on signaling reconnect", () => {
   test("reconnect closes stale peer connections and re-publishes existing streams", async () => {
     const brtc = new BandwidthRtc();
     const oldPublishPc = { close: jest.fn() };
-    const oldSubscribePc = { close: jest.fn() };
+    const oldSubscribePc = { close: jest.fn(), getReceivers: () => [] };
     (brtc as any).publishingPeerConnection = oldPublishPc;
     (brtc as any).subscribingPeerConnection = oldSubscribePc;
     (brtc as any).subscribingPeerConnectionSdpRevision = 5;
@@ -1010,7 +1014,7 @@ describe("bandwidthRtcV1 init on signaling reconnect", () => {
   test("reconnect with no published streams does not re-offer", async () => {
     const brtc = new BandwidthRtc();
     (brtc as any).publishingPeerConnection = { close: jest.fn() };
-    (brtc as any).subscribingPeerConnection = { close: jest.fn() };
+    (brtc as any).subscribingPeerConnection = { close: jest.fn(), getReceivers: () => [] };
     jest.spyOn(brtc as any, "setupPeerConnection").mockResolvedValue({ close: jest.fn() });
     const offerPublishSdp = jest.spyOn(brtc as any, "offerPublishSdp").mockResolvedValue({});
 
@@ -1339,7 +1343,7 @@ describe("bandwidthRtcV1 getCallStats", () => {
 
 describe("bandwidthRtcV1 call stats trace", () => {
   const TRACE_INTERVAL_MS = 5 * 60 * 1000;
-  const pc = () => ({ getStats: jest.fn().mockResolvedValue(new Map()), close: jest.fn() });
+  const pc = () => ({ getStats: jest.fn().mockResolvedValue(new Map()), close: jest.fn(), getReceivers: () => [] });
 
   beforeEach(() => {
     jest.useFakeTimers();

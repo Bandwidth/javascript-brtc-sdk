@@ -193,13 +193,17 @@ describe("Signaling websocket event handlers", () => {
       await jest.advanceTimersByTimeAsync(60000);
     }
 
-    test("should tear down and emit fatalError when a ping gets no reply", async () => {
+    // A dead connection is recovered, not ended: see signaling.recovery.test.ts
+    test("should drop the socket and start recovering when a ping gets no reply", async () => {
       const emitSpy = jest.spyOn(signaling, "emit");
+      const ws = (signaling as any).ws;
 
       await ping(Promise.reject(new RpcTimeoutError("timeout")));
 
-      expect(emitSpy).toHaveBeenCalledWith("fatalError", new Error("Connection lost: ping timed out"));
-      expect((signaling as any).ws).toBeNull();
+      expect(emitSpy).toHaveBeenCalledWith("connectionLost", "ping timed out");
+      expect(emitSpy).not.toHaveBeenCalledWith("fatalError", expect.anything());
+      expect(ws.close).toHaveBeenCalled();
+      expect((signaling as any).ws).not.toBe(ws);
     });
 
     test("should keep the session when a ping fails for another reason", async () => {
@@ -273,7 +277,7 @@ describe("Signaling websocket event handlers", () => {
     expect((signaling as any).isReady).toBe(false);
   });
 
-  test("should call _disconnect on close with code 1000", async () => {
+  test("R-14 a close before the session is established ends it as today, with no recovery", async () => {
     const closeCallback = getWsCallback("close");
     expect(closeCallback).toBeDefined();
 
@@ -282,6 +286,7 @@ describe("Signaling websocket event handlers", () => {
     // After _disconnect(false), ws should be null
     expect((signaling as any).ws).toBeNull();
     expect((signaling as any).isReady).toBe(false);
+    expect(signaling.isRecovering).toBe(false);
   });
 
   test("should emit disconnected once on a non-retryable close, not on 1001", async () => {

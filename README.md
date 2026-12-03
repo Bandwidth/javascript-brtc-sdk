@@ -110,6 +110,7 @@ bandwidthRtc.sendDtmf("5", undefined, 200, 100); // 200ms tone, 100ms gap
 ### onStreamAvailable
 
 - Description: called when a media stream is available to attach to the UI. This will be called for every independent stream presented to the Participant, meaning that if a new remote Participant is added to a subscribed Session a new stream will be made available to the browser, and will need to be presented to the UI for consumption by the user.
+- A call first offered while the session reconnects is announced once the session has reconnected, after `onReconnected` (see [Session recovery](#session-recovery)), so an `acceptStream()` made from inside this callback is sent.
 
 ```javascript
 bandwidthRtc.onStreamAvailable((event) => {
@@ -130,6 +131,81 @@ bandwidthRtc.onStreamUnavailable((event) => {
   );
 });
 ```
+
+### onStreamRecovered
+
+- Description: called once per call stream that survived a lost connection (see [Session recovery](#session-recovery)), after the new remote track is inside it. The `MediaStream` the application received on `onStreamAvailable` stays valid and keeps its id (`streamId`): the SDK swaps the new remote track into it, so an `<audio>` or `<video>` element playing it needs nothing. Remote track ids change; `trackIds` maps each old id to the new one.
+- Rebind here anything you built from a **track** rather than from the stream: a `MediaStreamTrack` you kept, a `new MediaStream([track])`, or a Web Audio source node. The old track has ended (its `ended` event fires during a recovery), so do not use a track's `ended` event to detect the end of a call: `onStreamUnavailable` is that signal.
+
+```javascript
+bandwidthRtc.onStreamRecovered((event) => {
+  console.log(`Stream ${event.streamId} recovered`, event.trackIds);
+  // Only needed for an app that built something from the track itself:
+  audioAnalyser.rebind(event.mediaStream.getAudioTracks()[0]);
+});
+```
+
+### onReconnecting and onReconnected
+
+The **session** reconnects (`onReconnecting`, `onReconnected`); a **call stream** is recovered (`onStreamRecovered`).
+
+- `onReconnecting`: called with no arguments once per loss of the connection, when the SDK starts reconnecting (see [Session recovery](#session-recovery)), however many attempts that takes. Until the session has reconnected, every action fails at once with `Not connected: recovering`.
+- `onReconnected`: called with no arguments once the session has reconnected, also when no call survived the outage. By then each call stream that ended during the outage has had its `onStreamUnavailable`, and each that survived its `onStreamRecovered`; a call first offered during the outage gets its `onStreamAvailable` right after. Actions made from here on, including from inside this callback, are sent.
+- If the session cannot be reconnected, `onReconnected` is not called: `onError` reports the terminal `CONNECTION_LOST`. Neither is called after `disconnect()`, and neither on `connect()`.
+
+```javascript
+bandwidthRtc.onReconnecting(() => showBanner("Reconnecting..."));
+bandwidthRtc.onReconnected(() => hideBanner());
+```
+
+### onError
+
+- Description: called with a `BandwidthRtcError` when something goes wrong that the application should know about. **(Provisional: the `terminal` and `code` names below await confirmation.)**
+  - `error.terminal` is `true` when the session has ended and the SDK will not reconnect; call `connect()` to start again. Call streams have already been reported on `onStreamUnavailable`. It is `false` when the session is still up.
+  - `error.code` says what happened:
+    - `CONNECTION_LOST` (terminal): the connection was lost and could not be re-established.
+    - `CONNECTION_CLOSED` (terminal): the gateway closed the session with a code that ends it.
+    - `CONNECT_FAILED` (terminal): `connect()` could not set the session up.
+    - `REPUBLISH_FAILED` (not terminal): re-publishing local media after a reconnect failed; the session is up but does not send that media.
+
+```javascript
+bandwidthRtc.onError((error) => {
+  if (error.terminal) {
+    console.error("Session ended", error.code, error);
+  } else {
+    console.warn("Session degraded", error.code, error);
+  }
+});
+```
+
+## Session recovery
+
+When the connection to the gateway is lost and the application did not ask for it, the SDK reconnects to the same session, so a call survives with a short gap in media. This covers a network change (Wi-Fi to cellular), a brief loss of connectivity, and a gateway restart.
+
+- A loss is: the websocket closing for any reason or dying with no close frame, no gateway heartbeat on a peer connection for `heartbeatTimeoutMs`, or a peer connection failing.
+- The SDK makes one attempt at a time, always as the same device, with a pause of `recoveryAttemptIntervalMs` between a failed attempt and the next one, for up to `recoveryWindowMs` after the loss (about 60 attempts with the defaults).
+- On success the SDK builds new peer connections. Published streams keep their captured tracks (no new `getUserMedia`), and call streams continue in the same `MediaStream` objects, with no second `onStreamAvailable`. A call that ended during the outage is reported on `onStreamUnavailable`. If the gateway no longer had the session, it sets up a new one for the same device and brings back no calls: each call stream is reported on `onStreamUnavailable` and the session goes on, with no error. The same happens on a gateway from before session recovery, which does not know `recoverSession`: the SDK sets the session up again on that connection, as the same device.
+- The SDK calls `onReconnecting` when it starts reconnecting, and `onReconnected` once the session is back. At that point the application hears, in this order: `onStreamUnavailable` for each call that ended during the outage and `onStreamRecovered` for each that survived, then `onReconnected`, then `onStreamAvailable` for each call first offered during the outage. A call offered and ended within the outage is never announced.
+- If no attempt succeeds within `recoveryWindowMs` (an attempt the gateway refuses is a failed attempt), the SDK reports each call stream on `onStreamUnavailable`, calls `onError` once with a terminal `CONNECTION_LOST`, and stops. It never connects as a new device on its own; the application may call `connect()` again.
+- Nothing is queued while the SDK is reconnecting. `hangupConnection`, `requestOutboundConnection`, `acceptStream`, `declineStream` and `publish` reject at once with a `BandwidthRtcError` whose message is `Not connected: recovering`, and are never sent; `sendDtmf` plays nothing and logs a warning. Call again once the session is back. `unpublish` stops the local media at once. `disconnect` returns at once and stops local media; the application hears nothing more about that session. The SDK keeps trying quietly, inside what is left of `recoveryWindowMs`, only to send the gateway a leave; a `connect()` made meanwhile stops that and starts a new session.
+- `connect()` called while the SDK is reconnecting starts nothing new: it resolves when the session is back and rejects if the session ends.
+- A call that was waiting for its reply when the connection was lost fails; it is never sent again, because sending it twice could repeat its effect (a second outbound call).
+
+**Real-browser check.** `scripts/browser/remote-stream-rewire.mjs` plays a call stream in an `<audio>` element in a real browser, moves it to a new peer connection through the SDK's stream facade the way a recovery does, and checks the element keeps playing the same `MediaStream`. It needs a browser, so it is not part of `npm test`:
+
+```sh
+npm install --no-save puppeteer-core@24
+node scripts/browser/remote-stream-rewire.mjs chrome "/path/to/Google Chrome"
+node scripts/browser/remote-stream-rewire.mjs firefox "/Applications/Firefox.app/Contents/MacOS/firefox"
+```
+
+Options, passed to `connect`:
+
+| Option                      | Default | Meaning                                                                                            |
+| --------------------------- | ------- | -------------------------------------------------------------------------------------------------- |
+| `recoveryWindowMs`          | 60000   | How long after a loss a new recovery attempt may still start                                       |
+| `recoveryAttemptIntervalMs` | 1000    | Pause between a failed attempt and the next one                                                    |
+| `heartbeatTimeoutMs`        | 10000   | How long a peer connection may go without a gateway heartbeat before the connection counts as lost |
 
 ### Notes
 

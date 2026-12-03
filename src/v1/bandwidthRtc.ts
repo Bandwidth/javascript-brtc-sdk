@@ -8,6 +8,7 @@ import logger, { LogLevel } from "../logging";
 import {
   AudioLevelChangeHandler,
   BandwidthRtcError,
+  BandwidthRtcErrorCode,
   DtmfSentHandler,
   EndpointType,
   HangupResult,
@@ -18,6 +19,7 @@ import {
   RtcStream,
 } from "../types";
 import { DiagnosticsBatcher } from "./diagnostics";
+import { RemoteStreams } from "./remoteStreams";
 import Signaling from "./signaling";
 import {
   CallStatsSnapshot,
@@ -25,8 +27,12 @@ import {
   ReadyMetadata,
   PublishedStream,
   PublishSdpAnswer,
+  RecoverSessionParams,
+  RecoverSessionResult,
   StreamMetadata,
+  StreamRecoveredEvent,
   StreamPublishMetadata,
+  CallDetailsByOffer,
   SubscribeSdpOffer,
   TrackMetadata,
   SetMediaPreferencesWebRtcResponse,
@@ -51,6 +57,21 @@ const TRACK_KIND_VIDEO = "video";
 const TELEPHONE_EVENT_MIME_TYPE = "audio/telephone-event";
 const TRACK_STATE_ENDED = "ended";
 
+/** The message of the error an application action gets while the SDK is recovering the session. */
+const RECOVERING_MESSAGE = "Not connected: recovering";
+
+/**
+ * The error an application action gets while the SDK is recovering the session: it fails at once and
+ * is never sent. Not terminal: the session may come back, and the application calls again then.
+ */
+const recoveringError = () => new BandwidthRtcError(RECOVERING_MESSAGE);
+
+/**
+ * The socket a peer-connection build was started for is no longer the session's: the application
+ * disconnected, or the connection was lost again. The build stops; nothing it made is kept.
+ */
+class PeerBuildAbandoned extends Error {}
+
 const HEARTBEAT_PING = "PING";
 const HEARTBEAT_PONG = "PONG";
 const DATA_CHANNEL_STATE_OPEN = "open";
@@ -66,6 +87,12 @@ const PUBLISH_ICE_CONNECT_POLL_INTERVAL_MS = 100;
 
 // The gateway owns ICE restart and rejects client offers until the peer is connected again.
 const RETRY_ICE_ON_FAILED = false;
+
+/**
+ * How long a peer may go without a gateway heartbeat PING before the connection counts as lost.
+ * The gateway pings every 3 s and gives up on a silent device after 10 s; this mirrors that.
+ */
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
 
 /** How often the call stats snapshot is written to the debug log while connected. */
 const CALL_STATS_TRACE_INTERVAL_MS = 5 * 60 * 1000;
@@ -132,6 +159,37 @@ export class BandwidthRtc {
   private readyHandler?: { (readyMetadata: ReadyMetadata): void };
   private dtmfSentHandler?: DtmfSentHandler;
   private errorHandler?: { (error: Error): void };
+  private streamRecoveredHandler?: { (event: StreamRecoveredEvent): void };
+  private reconnectingHandler?: { (): void };
+  private reconnectedHandler?: { (): void };
+
+  // The streams handed to the application on onStreamAvailable, kept stable while the media behind them moves
+  private remoteStreams: RemoteStreams = new RemoteStreams();
+
+  // Subscribing peer connections that are no longer current but stay open while the application's
+  // streams may hold their tracks: closing one ends those tracks, and a media element whose stream
+  // holds only ended tracks stops playing and does not resume when a new track is added
+  private retainedSubscribingPeers: Set<RTCPeerConnection> = new Set();
+
+  // Counts the application's disconnect() calls. Stream callbacks delivered in a batch stop as soon
+  // as it changes: once the application has disconnected, it hears nothing more about that session.
+  private disconnects = 0;
+
+  // True while init() builds peer connections; a recovery cannot complete before it finishes
+  private buildingPeers = false;
+
+  // Settles once the peer connections init() is building are installed, or once that build ends
+  // without them. The gateway may send its next offer for a new connection as soon as it has the
+  // answer to that connection's first offer, before the SDK has installed it; such an offer waits
+  // here and is then applied to the new connection instead of being refused.
+  private peersInstalled: Promise<void> = Promise.resolve();
+
+  // Gateway offers waiting at that gate or being applied. A recovery is not complete while any is,
+  // so streamRecovered never reports a session with an offer of the recovery round still unapplied.
+  private offersInProgress = 0;
+
+  // One watchdog per heartbeat data channel; reset by each gateway PING
+  private heartbeatWatchdogs: Map<RTCDataChannel, ReturnType<typeof setTimeout>> = new Map();
 
   // Caller identity for pending subscribe tracks, keyed by track id. The gateway
   // negotiates a fresh subscribe track per call and rides the call's metadata on
@@ -139,6 +197,17 @@ export class BandwidthRtc {
   // here when the offer arrives and attach it to onStreamAvailable when the
   // matching ontrack fires. Entries are cleared once consumed.
   private subscribeTrackMetadata: Map<string, TrackMetadata> = new Map();
+  // The same details keyed by stream id, from gateways that send streamMetadata; looked up first
+  private subscribeStreamMetadata: Map<string, TrackMetadata> = new Map();
+
+  // onStreamAvailable announcements of calls first offered while the session is being recovered,
+  // keyed by stream id, in arrival order. The offer itself is applied and answered when it arrives;
+  // only the announcement waits, and is delivered once the recovery completes, after onReconnected,
+  // so an action the application makes from inside it is sent. It is dropped, with no
+  // onStreamUnavailable, if its stream ends first, the attempt it came in fails, the recovery fails
+  // or the application disconnects: the application never heard of that call. This orders callbacks only; nothing the
+  // application asks for is kept.
+  private heldAnnouncements: Map<string, RtcStream> = new Map();
 
   /**
    * Construct a new instance of BandwidthRtc
@@ -157,7 +226,22 @@ export class BandwidthRtc {
     this.signaling.on("sdpOffer", this.handleSdpOffer.bind(this));
     this.signaling.on("init", this.init.bind(this));
     this.signaling.on("fatalError", this.handleError.bind(this));
-    this.signaling.on("disconnected", () => this.endCallStatsTraces("signaling disconnected"));
+    this.signaling.on("disconnected", () => {
+      this.endCallStatsTraces("signaling disconnected");
+      this.stopHeartbeatWatchdogs();
+      this.closeRetainedSubscribingPeers();
+      // A later session must not offer these to the gateway as streams to recover
+      this.remoteStreams.clear();
+      this.heldAnnouncements.clear();
+    });
+    // Fired once per loss, when the recovery starts; a failed attempt of the same recovery does not fire it again
+    this.signaling.on("connectionLost", () => {
+      this.stopHeartbeatWatchdogs();
+      this.callApp("onReconnecting", this.reconnectingHandler);
+    });
+    this.signaling.on("recovered", (result: RecoverSessionResult) => this.init(result, true, true));
+    this.signaling.on("sessionEnded", () => this.handleSessionEnded());
+    this.signaling.setRecoverSessionParams(() => this.recoverSessionParams());
 
     this.setMicEnabled = this.setMicEnabled.bind(this);
     this.setCameraEnabled = this.setCameraEnabled.bind(this);
@@ -171,6 +255,11 @@ export class BandwidthRtc {
    * @param options additional connection options; usually unnecessary
    */
   async connect(authParams: RtcAuthParams, options?: RtcOptions) {
+    if (this.signaling.isRecovering) {
+      // The session is being reconnected: nothing new starts, and the call settles with that outcome
+      await this.signaling.connect(authParams, options);
+      return;
+    }
     this.options = options;
 
     logger.info("Connecting to Bandwidth WebRTC");
@@ -191,7 +280,8 @@ export class BandwidthRtc {
   }
 
   /**
-   * Set the function that will be called when a subscribed stream becomes available.
+   * Set the function that will be called when a subscribed stream becomes available. A call first
+   * offered while the session reconnects is announced once it has reconnected, after onReconnected.
    * @param callback callback function
    */
   onStreamAvailable(callback: { (event: RtcStream): void }): void {
@@ -236,6 +326,58 @@ export class BandwidthRtc {
   }
 
   /**
+   * Set the function that will be called when a call stream survived a lost connection. The
+   * application keeps the MediaStream it received on onStreamAvailable: the SDK swaps the new
+   * remote tracks into it, so this is informational. Remote track ids change; the event maps
+   * old ids to new ones.
+   * @param callback callback function
+   */
+  onStreamRecovered(callback: { (event: StreamRecoveredEvent): void }): void {
+    this.streamRecoveredHandler = callback;
+  }
+
+  /**
+   * Set the function that will be called when the session's connection is lost and the SDK starts
+   * reconnecting it. Called once per loss, however many attempts the reconnect takes. Until the
+   * session has reconnected, every action (hang-up, accept, decline, outbound request, publish)
+   * fails at once with the "Not connected: recovering" error. Not called after disconnect().
+   *
+   * The session "reconnects" (onReconnecting, onReconnected); a call stream "is recovered"
+   * (onStreamRecovered).
+   * @param callback callback function
+   */
+  onReconnecting(callback: { (): void }): void {
+    this.reconnectingHandler = callback;
+  }
+
+  /**
+   * Set the function that will be called once the session has reconnected after onReconnecting,
+   * also when no call stream survived the outage. By then each call stream that ended during the
+   * outage has had its onStreamUnavailable and each that survived its onStreamRecovered; actions
+   * made from here on are sent. If the session cannot be reconnected, this is not called: onError
+   * reports the terminal error instead. Not called after disconnect().
+   * @param callback callback function
+   */
+  onReconnected(callback: { (): void }): void {
+    this.reconnectedHandler = callback;
+  }
+
+  // An application callback that throws must not stop the SDK's work around it: starting the
+  // recovery, the rest of a recovery's completion batch, or the rest of the session's terminal end.
+  // Used for onReconnecting and for every callback of those two batches; the stream callbacks
+  // elsewhere are called directly.
+  private callApp<A extends unknown[]>(name: string, callback: ((...args: A) => void) | undefined, ...args: A) {
+    if (!callback) {
+      return;
+    }
+    try {
+      callback(...args);
+    } catch (err) {
+      logger.error(`The application's ${name} callback threw`, err);
+    }
+  }
+
+  /**
    * Publish media to the Bandwidth WebRTC platform
    *
    * This function can publish an existing MediaStream, or it can create and publish a new media stream from MediaStreamConstraints
@@ -251,6 +393,9 @@ export class BandwidthRtc {
     alias?: string,
     codecPreferences?: CodecPreferences,
   ): Promise<RtcStream> {
+    if (this.signaling.isRecovering) {
+      throw recoveringError();
+    }
     // Cast or create a MediaStream from the input
     let mediaStream: MediaStream;
     // Only set when we acquired the stream ourselves; retained so ended tracks can be re-acquired.
@@ -346,6 +491,15 @@ export class BandwidthRtc {
       return;
     }
 
+    if (this.signaling.isRecovering) {
+      // The publishing connection is rebuilt when the session is back, and only streams still
+      // published are added to it, so releasing them here is all the unpublish needs.
+      await this.publishMutex.runExclusive(async () => {
+        this.cleanupPublishedStreams(...publishedStreams);
+      });
+      return;
+    }
+
     // Stop local media first so unpublish takes effect even if renegotiation fails. The
     // mutex keeps transceiver removal out of an in-flight negotiation.
     await this.publishMutex.runExclusive(async () => {
@@ -406,6 +560,11 @@ export class BandwidthRtc {
    * @param interToneGap Gap between tones in milliseconds (default: 70). Minimum 30.
    */
   sendDtmf(tone: string, streamId?: string, duration: number = 100, interToneGap: number = 70) {
+    if (this.signaling.isRecovering) {
+      // Nothing is kept for later. Like the other ways DTMF is not sent, this is logged, not thrown.
+      logger.warn(`sendDtmf: not sent: ${RECOVERING_MESSAGE}`);
+      return;
+    }
     const insert = (dtmfSender: RTCDTMFSender, id: string) => {
       if (!dtmfSender.canInsertDTMF) {
         logger.warn(`sendDtmf: DTMF sender for stream ${id} is not ready (canInsertDTMF is false); skipping`);
@@ -687,29 +846,126 @@ export class BandwidthRtc {
    */
   disconnect() {
     logger.info("Disconnecting");
+    this.disconnects++;
     this.endCallStatsTraces("disconnect");
+    this.stopHeartbeatWatchdogs();
     this.cleanupPublishedStreams();
     this.publishingPeerConnection?.close();
     this.subscribingPeerConnection?.close();
     this.publishingPeerConnection = undefined;
     this.subscribingPeerConnection = undefined;
+    this.closeRetainedSubscribingPeers();
+    this.remoteStreams.clear();
+    this.heldAnnouncements.clear();
+    // While reconnecting, signaling sends the leave once the session is back. A peer-connection
+    // build still running stops, because the socket it was started for is dropped here.
     this.signaling.disconnect();
   }
 
   requestOutboundConnection(id: string, type: EndpointType): Promise<OutboundConnectionResult> {
-    return this.signaling.requestOutboundConnection(id, type);
+    return this.unlessRecovering(() => this.signaling.requestOutboundConnection(id, type));
   }
 
   hangupConnection(endpoint: string, type: EndpointType): Promise<HangupResult> {
-    return this.signaling.hangupConnection(endpoint, type);
+    return this.unlessRecovering(() => this.signaling.hangupConnection(endpoint, type));
   }
 
   acceptStream(): Promise<void> {
-    return this.signaling.acceptStream();
+    return this.unlessRecovering(() => this.signaling.acceptStream());
   }
 
   declineStream(): Promise<void> {
-    return this.signaling.declineStream();
+    return this.unlessRecovering(() => this.signaling.declineStream());
+  }
+
+  /**
+   * Runs an application action now, or, while the session is being recovered, fails it at once.
+   * Nothing is kept for later: the application calls again once the session is back. A hang-up acts
+   * only on a call that exists when it is made.
+   */
+  private unlessRecovering<T>(run: () => Promise<T>): Promise<T> {
+    if (this.signaling.isRecovering) {
+      return Promise.reject(recoveringError());
+    }
+    return run();
+  }
+
+  // What recoverSession tells the gateway this device was publishing and receiving. Built as each
+  // attempt starts, so it lists exactly the call streams the application holds.
+  private recoverSessionParams(): RecoverSessionParams {
+    this.dropUnannouncedStreams();
+    return {
+      publishStreamIds: [...this.publishedStreams.keys()],
+      subscribeStreams: this.remoteStreams.subscribeStreams(),
+    };
+  }
+
+  /**
+   * A call stream first offered during an earlier attempt of this recovery, which then failed, goes
+   * with that attempt: the application was never shown it, so it is forgotten with no callback and
+   * not presented to the gateway. If the call is still up, the gateway offers it again as new, and
+   * it is announced once the recovery completes.
+   */
+  private dropUnannouncedStreams() {
+    for (const streamId of this.heldAnnouncements.keys()) {
+      logger.info(`Call stream ${streamId} was new in a failed attempt; it is not presented again`);
+      this.remoteStreams.forget(streamId);
+      this.activeCallStreamIds.delete(streamId);
+    }
+    this.heldAnnouncements.clear();
+  }
+
+  /**
+   * The session ended for good without the application asking (the recovery did not succeed, or the
+   * gateway closed it). Close the peer connections and tell the application each call stream ended.
+   */
+  private handleSessionEnded() {
+    this.endInCallStatsTrace("session ended");
+    this.stopHeartbeatWatchdogs();
+    this.publishingPeerConnection?.close();
+    this.subscribingPeerConnection?.close();
+    this.publishingPeerConnection = undefined;
+    this.subscribingPeerConnection = undefined;
+    this.closeRetainedSubscribingPeers();
+    // A call first offered during the failed recovery was never announced, so it gets no end either
+    const held = this.heldAnnouncements;
+    this.heldAnnouncements = new Map();
+    const disconnects = this.disconnects;
+    for (const appStream of this.remoteStreams.endAll()) {
+      if (this.disconnects !== disconnects) {
+        return;
+      }
+      if (held.has(appStream.id)) {
+        continue;
+      }
+      logger.debug("onStreamUnavailable", appStream.id);
+      // A throwing callback must not skip the other streams or the terminal error that follows
+      this.callApp("onStreamUnavailable", this.streamUnavailableHandler, {
+        mediaTypes: [MediaType.AUDIO],
+        mediaStream: appStream,
+      });
+    }
+  }
+
+  // Closes each retained subscribing peer connection none of whose tracks the application's streams hold
+  private releaseRetainedSubscribingPeers() {
+    for (const pc of [...this.retainedSubscribingPeers]) {
+      if (!pc.getReceivers().some((receiver) => this.remoteStreams.holdsTrack(receiver.track))) {
+        this.retainedSubscribingPeers.delete(pc);
+        pc.close();
+      }
+    }
+  }
+
+  // The application's streams are ended or forgotten: nothing needs the retained connections
+  private closeRetainedSubscribingPeers() {
+    this.retainedSubscribingPeers.forEach((pc) => pc.close());
+    this.retainedSubscribingPeers.clear();
+  }
+
+  private stopHeartbeatWatchdogs() {
+    this.heartbeatWatchdogs.forEach((timer) => clearTimeout(timer));
+    this.heartbeatWatchdogs.clear();
   }
 
   // Re-publishes the SDP with iceRestart=true to trigger ICE renegotiation after a connection failure.
@@ -825,10 +1081,24 @@ export class BandwidthRtc {
   // restart on the publishing connection; anything else (including missing peerType, for older
   // gateways) is the existing subscribe renegotiation.
   private async handleSdpOffer(offer: SubscribeSdpOffer): Promise<void> {
-    if (offer.peerType === PEER_CONNECTION_TYPE_PUBLISH) {
-      await this.handlePublishSdpOffer(offer);
-    } else {
-      await this.handleSubscribeSdpOffer(offer);
+    this.offersInProgress++;
+    try {
+      // An offer for connections still being built is applied once they are installed
+      const socketId = this.signaling.socketId;
+      await this.peersInstalled;
+      if (this.signaling.socketId !== socketId) {
+        logger.info("SDP offer dropped: the socket it came on is no longer the session's");
+        return;
+      }
+      if (offer.peerType === PEER_CONNECTION_TYPE_PUBLISH) {
+        await this.handlePublishSdpOffer(offer);
+      } else {
+        await this.handleSubscribeSdpOffer(offer);
+      }
+    } finally {
+      this.offersInProgress--;
+      // A recovery whose peers connected while this offer was in progress completes now
+      this.completeRecoveryIfConnected();
     }
   }
 
@@ -893,9 +1163,7 @@ export class BandwidthRtc {
 
         // Stash per-track caller identity before applying the offer: setRemoteDescription
         // can fire ontrack synchronously, and the handler looks the metadata up by track id.
-        for (const [trackId, metadata] of Object.entries(subscribeSdpOffer.trackMetadata ?? {})) {
-          this.subscribeTrackMetadata.set(trackId, metadata);
-        }
+        this.stashCallDetails(subscribeSdpOffer);
 
         await this.stashPreRenegotiationCallStats();
 
@@ -912,6 +1180,13 @@ export class BandwidthRtc {
         await this.subscribingPeerConnection!.setLocalDescription(localSdpAnswer);
         await this.signaling.answerSdp(localSdpAnswer.sdp, PEER_CONNECTION_TYPE_SUBSCRIBE);
 
+        // A re-offer, including a gateway ICE restart, normally keeps each receiver's track. If it
+        // delivered a new track for a stream the application holds, the facade rewired it. During
+        // a recovery that is reported when the recovery completes.
+        if (!this.signaling.isRebuilding) {
+          this.reportRewiredStreams(this.remoteStreams.takeRewired());
+        }
+
         this.subscribingPeerConnectionSdpRevision = subscribeSdpOffer.sdpRevision;
         logger.debug(`set current SDP revision to ${this.subscribingPeerConnectionSdpRevision}`);
       });
@@ -921,14 +1196,140 @@ export class BandwidthRtc {
     }
   }
 
-  public async init(setMediaPreferencesResponse: SetMediaPreferencesWebRtcResponse, isReconnect: boolean = false) {
-    return this.initMutex.runExclusive(() => this.doInit(setMediaPreferencesResponse, isReconnect));
+  /**
+   * Builds the peer connections from the gateway's offers. isReconnect: the session came back
+   * on a new socket, so published streams are re-published. isRecovery: it is the same session,
+   * recovered, so call streams the application holds continue in the same stream objects.
+   */
+  public async init(setMediaPreferencesResponse: SetMediaPreferencesWebRtcResponse, isReconnect: boolean = false, isRecovery: boolean = false) {
+    this.buildingPeers = true;
+    // The socket these offers came on. The build is for that socket only and stops if it goes.
+    const socketId = this.signaling.socketId;
+    let installed: () => void = () => undefined;
+    this.peersInstalled = new Promise<void>((resolve) => (installed = resolve));
+    try {
+      await this.initMutex.runExclusive(() => this.doInit(setMediaPreferencesResponse, isReconnect, isRecovery, socketId, installed));
+    } catch (err) {
+      if (err instanceof PeerBuildAbandoned) {
+        // Whatever replaced or ended the socket decides what happens next
+        logger.info("Peer connection build stopped: its socket is no longer the session's");
+        return;
+      }
+      if (isRecovery) {
+        // Not a complete recovery: a failed attempt of the same recovery
+        logger.error("Rebuilding the peer connections after a recovery failed", err);
+        this.signaling.reportConnectionLost(`rebuilding the peer connections failed: ${err}`);
+        return;
+      }
+      throw err;
+    } finally {
+      this.buildingPeers = false;
+      installed();
+    }
+    if (isRecovery) {
+      // The recovery completes, and waiting actions run, once both new peers are connected
+      this.completeRecoveryIfConnected();
+    }
   }
 
-  private async doInit(setMediaPreferencesResponse: SetMediaPreferencesWebRtcResponse, isReconnect: boolean = false) {
+  /**
+   * A recovery is complete when both of its new peer connections are connected and no gateway offer
+   * is waiting or being applied. Checked when the rebuild finishes, whenever a peer connects and
+   * whenever an offer is done; a loss before then is a failed attempt of the same recovery.
+   */
+  private completeRecoveryIfConnected() {
+    if (!this.signaling.isRebuilding || this.buildingPeers || this.offersInProgress > 0) {
+      return;
+    }
+    const peers = [this.publishingPeerConnection, this.subscribingPeerConnection];
+    if (!peers.every((pc) => pc?.connectionState === CONNECTION_STATE_CONNECTED)) {
+      return;
+    }
+    this.signaling.recoveryComplete();
+    // Only now does the application hear about its streams: those the gateway brought back were
+    // rewired into the objects it holds, the others ended during the outage
+    const { rewired, lost } = this.remoteStreams.completeRebuild();
+    // A call first offered during this recovery is announced last, as new; it is neither ended nor
+    // recovered for the application, which has not heard of it yet
+    const held = this.heldAnnouncements;
+    this.heldAnnouncements = new Map();
+    const disconnects = this.disconnects;
+    for (const appStream of lost) {
+      if (this.disconnects !== disconnects) {
+        return;
+      }
+      if (held.has(appStream.id)) {
+        logger.info(`Call stream ${appStream.id} ended during the outage before it was announced`);
+        continue;
+      }
+      logger.info(`Call stream ${appStream.id} ended during the outage`);
+      this.callApp("onStreamUnavailable", this.streamUnavailableHandler, {
+        mediaTypes: [MediaType.AUDIO],
+        mediaStream: appStream,
+      });
+    }
+    if (this.disconnects !== disconnects) {
+      return;
+    }
+    // The lost streams are forgotten, so the old connection that still fed them can close
+    this.releaseRetainedSubscribingPeers();
+    this.reportRewiredStreams(
+      rewired.filter(({ appStream }) => !held.has(appStream.id)),
+      true,
+    );
+    if (this.disconnects !== disconnects) {
+      return;
+    }
+    this.callApp("onReconnected", this.reconnectedHandler);
+    // The session is back, so an action the application makes from inside an announcement is sent
+    for (const [streamId, announcement] of held) {
+      if (this.disconnects !== disconnects) {
+        return;
+      }
+      if (!this.remoteStreams.holdsStream(streamId)) {
+        continue;
+      }
+      logger.debug("onStreamAvailable", streamId);
+      this.callApp("onStreamAvailable", this.streamAvailableHandler, announcement);
+    }
+  }
+
+  private async doInit(
+    setMediaPreferencesResponse: SetMediaPreferencesWebRtcResponse,
+    isReconnect: boolean = false,
+    isRecovery: boolean = false,
+    socketId: number = this.signaling.socketId,
+    installed: () => void = () => undefined,
+  ) {
+    // Waiting for the mutex, the build may already belong to a socket that is gone
+    this.assertSocketCurrent(socketId);
+    // The publishing connection this build creates; closed if the build is abandoned before it is kept
+    const abandonedWith: RTCPeerConnection[] = [];
+    try {
+      await this.buildPeers(setMediaPreferencesResponse, isReconnect, isRecovery, socketId, abandonedWith, installed);
+    } catch (err) {
+      // A call that failed because its socket went away is the same as finding the socket gone
+      if (err instanceof PeerBuildAbandoned || this.signaling.socketId !== socketId) {
+        abandonedWith.filter((pc) => pc !== this.publishingPeerConnection).forEach((pc) => pc.close());
+        throw err instanceof PeerBuildAbandoned ? err : new PeerBuildAbandoned(`The socket this peer connection build was for is gone: ${err}`);
+      }
+      throw err;
+    }
+  }
+
+  private async buildPeers(
+    setMediaPreferencesResponse: SetMediaPreferencesWebRtcResponse,
+    isReconnect: boolean,
+    isRecovery: boolean,
+    socketId: number,
+    abandonedWith: RTCPeerConnection[],
+    installed: () => void,
+  ) {
     // The subscribing peer connection and streamTracks are rebuilt below, so the old call streams never
     // fire onremovetrack. End their trace now, while the old peer connections can still be read.
-    this.endInCallStatsTrace("reconnect");
+    this.endInCallStatsTrace(isRecovery ? "recovery" : "reconnect");
+    // Their heartbeat channels close with them
+    this.stopHeartbeatWatchdogs();
 
     if (isReconnect) {
       // The signaling websocket reconnected (e.g. a gateway-initiated 1001 that expects the
@@ -940,7 +1341,11 @@ export class BandwidthRtc {
       logger.info("Signaling reconnected; rebuilding peer connections and re-publishing existing streams");
       this.subscribingPeerConnectionSdpRevision = 0;
       this.subscribeTrackMetadata.clear();
+      this.subscribeStreamMetadata.clear();
     }
+    // The subscribe offer of this answer can carry the details of calls it offers: a call that came
+    // in while the session was being recovered, or one waiting at the first connect
+    this.stashCallDetails(setMediaPreferencesResponse.subscribeSdpOffer);
 
     const publishOnTrackHandler = (event: RTCTrackEvent) => {
       logger.debug("publish ontrack event", event);
@@ -951,11 +1356,16 @@ export class BandwidthRtc {
     // A reconnect re-runs init() against a fresh offer; the previous peer connection (if any)
     // is already dead on the far end, but nothing local closes it, so it leaks otherwise.
     this.publishingPeerConnection?.close();
-    this.publishingPeerConnection = await this.setupPeerConnection(
+    this.publishingPeerConnection = undefined;
+    const publishing = await this.setupPeerConnection(
       PEER_CONNECTION_TYPE_PUBLISH,
       publishOnTrackHandler,
       setMediaPreferencesResponse.publishSdpOffer.sdpOffer,
+      socketId,
+      (pc) => abandonedWith.push(pc),
     );
+    this.assertSocketCurrent(socketId);
+    this.publishingPeerConnection = publishing;
 
     let streamTracks: Map<MediaStream, Set<MediaStreamTrack>> = new Map();
 
@@ -1000,13 +1410,22 @@ export class BandwidthRtc {
           // m-section went inactive: the stream is unavailable. Each call uses a
           // unique stream, so clean up its entry as we fire.
           streamTracks.delete(stream);
-          logger.debug("onStreamUnavailable", stream.id);
+          // After a recovery the application holds the original stream object, not this one
+          const appStream = this.remoteStreams.ended(stream, removedTrack);
+          if (!appStream) {
+            return;
+          }
           if (this.activeCallStreamIds.delete(stream.id) && this.activeCallStreamIds.size === 0) {
             this.endInCallStatsTrace(CALL_ENDED_REASON);
           }
+          if (this.heldAnnouncements.delete(appStream.id)) {
+            logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
+            return;
+          }
+          logger.debug("onStreamUnavailable", stream.id);
           this.streamUnavailableHandler?.({
             mediaTypes: [MediaType.AUDIO],
-            mediaStream: stream,
+            mediaStream: appStream,
           });
         };
       }
@@ -1019,7 +1438,20 @@ export class BandwidthRtc {
         logger.debug("ontrack fired with no associated stream, not firing onStreamAvailable");
         return;
       }
-      let metadata = this.subscribeTrackMetadata.get(track.id);
+      const { isNew } = this.remoteStreams.present(stream, track, event.transceiver?.mid);
+      if (!isNew) {
+        // A stream the application already holds: its new track was rewired into that same object,
+        // and onStreamRecovered reports it once the offer is applied. No second onStreamAvailable.
+        const wasIdle = this.activeCallStreamIds.size === 0;
+        this.activeCallStreamIds.add(stream.id);
+        if (wasIdle) {
+          this.startInCallStatsTrace();
+        }
+        return;
+      }
+      // The stream id names this call alone, so its entry wins; each entry is used once
+      let metadata = this.subscribeStreamMetadata.get(stream.id) ?? this.subscribeTrackMetadata.get(track.id);
+      this.subscribeStreamMetadata.delete(stream.id);
       if (metadata) {
         this.subscribeTrackMetadata.delete(track.id);
       } else if (this.subscribeTrackMetadata.size === 1) {
@@ -1030,30 +1462,76 @@ export class BandwidthRtc {
         metadata = this.subscribeTrackMetadata.get(onlyTrackId);
         this.subscribeTrackMetadata.delete(onlyTrackId);
       }
-      logger.debug("onStreamAvailable", stream.id, metadata);
       const wasIdle = this.activeCallStreamIds.size === 0;
       this.activeCallStreamIds.add(stream.id);
       if (wasIdle) {
         this.startInCallStatsTrace();
       }
-      this.streamAvailableHandler?.({
+      const announcement: RtcStream = {
         mediaTypes: [MediaType.AUDIO],
         mediaStream: stream,
         from: metadata?.from,
         fromType: metadata?.fromType,
-        autoAccepted: metadata?.autoAccepted,
+        // Gateways deployed before the field was always written leave it out when it is false
+        autoAccepted: metadata?.autoAccepted ?? false,
         tags: metadata?.tags,
-      });
+      };
+      if (this.signaling.isRecovering) {
+        // The offer is applied and answered now; only the announcement waits for the recovery to complete
+        logger.debug("onStreamAvailable held until the recovery completes", stream.id, metadata);
+        this.heldAnnouncements.set(stream.id, announcement);
+        return;
+      }
+      logger.debug("onStreamAvailable", stream.id, metadata);
+      this.streamAvailableHandler?.(announcement);
     };
-    this.subscribingPeerConnection?.close();
-    this.subscribingPeerConnection = await this.setupPeerConnection(
-      PEER_CONNECTION_TYPE_SUBSCRIBE,
-      subscriptionOnTrackHandler,
-      setMediaPreferencesResponse.subscribeSdpOffer.sdpOffer,
-    );
+    if (isRecovery) {
+      this.remoteStreams.beginRebuild();
+    }
+    // The old connection closes only once the application's streams no longer hold its tracks, that
+    // is once the new connection has delivered them. If the new one cannot be set up, whichever of
+    // the two feeds the application's streams stays open until a later build replaces it.
+    if (this.subscribingPeerConnection) {
+      this.retainedSubscribingPeers.add(this.subscribingPeerConnection);
+      this.subscribingPeerConnection = undefined;
+    }
+    try {
+      const subscribing = await this.setupPeerConnection(
+        PEER_CONNECTION_TYPE_SUBSCRIBE,
+        subscriptionOnTrackHandler,
+        setMediaPreferencesResponse.subscribeSdpOffer.sdpOffer,
+        socketId,
+        (pc) => this.retainedSubscribingPeers.add(pc),
+      );
+      this.assertSocketCurrent(socketId);
+      this.retainedSubscribingPeers.delete(subscribing);
+      this.subscribingPeerConnection = subscribing;
+      // Both new connections are in place: gateway offers that waited for them can be applied
+      installed();
+    } finally {
+      this.releaseRetainedSubscribingPeers();
+    }
 
     if (isReconnect) {
-      await this.republishStreams();
+      await this.republishStreams(socketId);
+    }
+  }
+
+  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. inCompletionBatch:
+  // reported by a recovery's completion, where a throwing callback must not skip the rest of the batch.
+  private reportRewiredStreams(rewired: { appStream: MediaStream; trackIds: { [oldTrackId: string]: string } }[], inCompletionBatch = false) {
+    const disconnects = this.disconnects;
+    for (const { appStream, trackIds } of rewired) {
+      if (this.disconnects !== disconnects) {
+        return;
+      }
+      logger.info(`Call stream ${appStream.id} rewired to new tracks`, trackIds);
+      const event = { streamId: appStream.id, mediaStream: appStream, trackIds };
+      if (inCompletionBatch) {
+        this.callApp("onStreamRecovered", this.streamRecoveredHandler, event);
+      } else {
+        this.streamRecoveredHandler?.(event);
+      }
     }
   }
 
@@ -1068,8 +1546,10 @@ export class BandwidthRtc {
    * init() is driven by a signaling event, so a throw here would only become an
    * unhandled rejection. Report it to the application instead: the session is up
    * but cannot publish, and only the application can decide what to do about that.
+   * The one exception: when socketId's socket is gone, the build was abandoned, and
+   * PeerBuildAbandoned is thrown for doInit() to handle, with nothing reported.
    */
-  private async republishStreams(): Promise<void> {
+  private async republishStreams(socketId?: number): Promise<void> {
     if (this.publishedStreams.size === 0) {
       return;
     }
@@ -1123,8 +1603,16 @@ export class BandwidthRtc {
         throw new BandwidthRtcError(`Failed to reacquire tracks for ${reacquireErrors.length} stream(s): ${reacquireErrors.join(", ")}`);
       }
     } catch (err) {
+      if (socketId !== undefined && this.signaling.socketId !== socketId) {
+        // The socket went away (the application disconnected, or the connection was lost again):
+        // the offer was abandoned with the build, which is not a publish failure to report
+        throw new PeerBuildAbandoned(`Re-publishing stopped: its socket is gone: ${err}`);
+      }
       logger.error("Failed to republish streams after reconnect", err);
-      this.handleError(new BandwidthRtcError(`Failed to republish streams after reconnect: ${err}`));
+      // The session stays up: this error is not terminal
+      this.handleError(
+        new BandwidthRtcError(`Failed to republish streams after reconnect: ${err}`, { code: BandwidthRtcErrorCode.REPUBLISH_FAILED, terminal: false }),
+      );
     }
   }
 
@@ -1213,24 +1701,56 @@ export class BandwidthRtc {
     }
   }
 
+  // Throws PeerBuildAbandoned when the socket a build was started for is no longer the session's
+  private assertSocketCurrent(socketId: number) {
+    if (this.signaling.socketId !== socketId) {
+      throw new PeerBuildAbandoned("The socket this peer connection build was for is gone");
+    }
+  }
+
+  // Keeps the caller details a subscribe offer carries until ontrack announces the call they belong to
+  private stashCallDetails(offer: CallDetailsByOffer | undefined) {
+    for (const [trackId, metadata] of Object.entries(offer?.trackMetadata ?? {})) {
+      this.subscribeTrackMetadata.set(trackId, metadata);
+    }
+    for (const [streamId, metadata] of Object.entries(offer?.streamMetadata ?? {})) {
+      this.subscribeStreamMetadata.set(streamId, metadata);
+    }
+  }
+
+  /**
+   * Creates a peer connection and applies the gateway's initial offer. socketId: the answer is
+   * sent only while that socket is still the session's, never to a socket that replaced it.
+   * onCreated receives the connection as soon as it exists, so a caller can account for it even
+   * when applying the offer fails.
+   */
   private async setupPeerConnection(
     peerConnectionType: string,
     onTrack: { (event: RTCTrackEvent): void },
     initialSdpOffer?: string,
+    socketId?: number,
+    onCreated?: (pc: RTCPeerConnection) => void,
   ): Promise<RTCPeerConnection> {
     logger.debug("Setting up RTCPeerConnection");
     const peerConnection = this.createPeerConnection();
+    onCreated?.(peerConnection);
     this.setupNewPeerConnection(peerConnection, onTrack);
     peerConnection.onconnectionstatechange = async (event: Event) => {
       try {
         const pc = event.target as RTCPeerConnection;
         const connectionState = pc.connectionState;
         logger.debug("onconnectionstatechange", connectionState, pc);
-        if (connectionState === CONNECTION_STATE_DISCONNECTED) {
+        if (connectionState === CONNECTION_STATE_CONNECTED) {
+          this.completeRecoveryIfConnected();
+        } else if (connectionState === CONNECTION_STATE_DISCONNECTED) {
           logger.warn("Peer disconnected, connection may be reestablished");
         } else if (connectionState === CONNECTION_STATE_FAILED) {
           logger.warn("Connection failed, ICE restart required");
           await this.retryIceOnFailed(pc, peerConnectionType, RETRY_ICE_ON_FAILED);
+          // A failed peer connection is a lost session: recover it on new peers
+          if (pc === this.publishingPeerConnection || pc === this.subscribingPeerConnection) {
+            this.signaling.reportConnectionLost(`${peerConnectionType} peer connection failed`);
+          }
         }
       } catch (err) {
         logger.warn("onconnectionstatechange error", err);
@@ -1246,6 +1766,9 @@ export class BandwidthRtc {
       let answerSdp = await peerConnection.createAnswer();
       logger.debug("Creating initial SDP answer", answerSdp);
       await peerConnection.setLocalDescription(answerSdp);
+      if (socketId !== undefined) {
+        this.assertSocketCurrent(socketId);
+      }
       await this.signaling.answerSdp(answerSdp.sdp!, peerConnectionType);
     }
 
@@ -1261,6 +1784,9 @@ export class BandwidthRtc {
         logger.info("Heartbeat Data Channel opened", dataChannel);
         dataChannel.onmessage = (event) => {
           logger.debug("Heartbeat Data Channel message", event.data);
+          if (event.data == HEARTBEAT_PING) {
+            this.resetHeartbeatWatchdog(peerConnection, dataChannel);
+          }
           if (event.data == HEARTBEAT_PING && dataChannel.readyState === DATA_CHANNEL_STATE_OPEN) {
             logger.debug("Received PING, sending PONG");
             dataChannel.send(HEARTBEAT_PONG);
@@ -1310,6 +1836,24 @@ export class BandwidthRtc {
     };
 
     peerConnection.ontrack = onTrack;
+  }
+
+  /**
+   * Missed gateway heartbeats mean the connection is lost even when the websocket still looks
+   * open. Armed by the first PING, so a peer whose gateway never pings is never reported.
+   */
+  private resetHeartbeatWatchdog(peerConnection: RTCPeerConnection, dataChannel: RTCDataChannel) {
+    clearTimeout(this.heartbeatWatchdogs.get(dataChannel));
+    const timeoutMs = this.options?.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    this.heartbeatWatchdogs.set(
+      dataChannel,
+      setTimeout(() => {
+        this.heartbeatWatchdogs.delete(dataChannel);
+        if (peerConnection === this.publishingPeerConnection || peerConnection === this.subscribingPeerConnection) {
+          this.signaling.reportConnectionLost(`no gateway heartbeat for ${timeoutMs}ms`);
+        }
+      }, timeoutMs),
+    );
   }
 
   private addStreamToPublishingPeerConnection(mediaStream: MediaStream, codecPreferences?: CodecPreferences) {
