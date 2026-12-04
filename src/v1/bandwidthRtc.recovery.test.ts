@@ -2683,7 +2683,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-134 disconnect() while publish() is creating its offer, then connect(): that publish settles with the not-connected error, and the next publish goes through", async () => {
+    test("R-134 disconnect() while publish() is creating its offer, then connect(): that publish fails with the publish-failed error, and the next publish goes through", async () => {
       hangOn(currentPeers()[0], "createOffer");
       let settledYet = false;
       const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
@@ -2694,7 +2694,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(settledYet).toBe(true);
       const outcome = await first;
       expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
-      expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
+      expect(outcome.error.message).toBe("Publish failed: disconnect() was called while publishing");
 
       await connect();
       await publishLocal("local-2");
@@ -2725,7 +2725,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-134 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error, and the next session's publish goes through", async () => {
+    test("R-134 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error (its offer was sent, so it is not the publish-failed case), and the next session's publish goes through", async () => {
       mockGateway.unanswered.add("offerSdp");
       mockGateway.closeEventLost = true;
       let settledYet = false;
@@ -2737,12 +2737,44 @@ describe("bandwidthRtcV1 session recovery", () => {
       await flush();
       expect(settledYet).toBe(true);
       const outcome = await first;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
       expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
 
       mockGateway.unanswered.clear();
       await connect();
       await publishLocal("local-2");
       expect(offersOn(lastClient())).toHaveLength(1);
+    });
+
+    test("R-134 disconnect() while publish() applies its answer: that publish fails with the publish-failed error, not the peer connection's close", async () => {
+      hangOn(currentPeers()[0], "setRemoteDescription", "v=0 answer");
+      let settledYet = false;
+      const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
+      await flush();
+      expect(offersOn(lastClient())).toHaveLength(1);
+
+      brtc.disconnect();
+      await flush();
+      expect(settledYet).toBe(true);
+      const outcome = await first;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.message).toBe("Publish failed: disconnect() was called while publishing");
+    });
+
+    test("R-134 disconnect() while publish() waits for the microphone: it fails with the publish-failed error and the media it captured is stopped", async () => {
+      const mic = localTrack("mic-captured");
+      let grant!: () => void;
+      getUserMedia.mockReturnValue(new Promise((resolve) => (grant = () => resolve(new FakeMediaStream("captured", [mic])))));
+      const publishing = settled(brtc.publish({ audio: true }));
+      await flush();
+
+      brtc.disconnect();
+      grant();
+      const outcome = await publishing;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.message).toBe("Publish failed: disconnect() was called while publishing");
+      expect(mic.stop).toHaveBeenCalled();
+      expect(offersOn(lastClient())).toEqual([]);
     });
 
     test("R-134 a recovery while a gateway publish re-offer is being applied on the old publishing connection: the rebuild closes that connection, its republish is not held at the publish lock, and the recovery completes", async () => {
@@ -2834,6 +2866,56 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(outcome.error.terminal).toBe(true);
       expect(mic.stop).toHaveBeenCalled();
       expect((brtc as any).publishedStreams.size).toBe(0);
+    });
+
+    describe("R-135 (d) a final close (4409) while publish() is in progress, the session ends for good: publish() fails with that terminal error, leaving nothing published or captured", () => {
+      const expectTerminalAndReleased = (outcome: any, mic: any) => {
+        expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+        expect(outcome.error.terminal).toBe(true);
+        expect(outcome.error.code).toBe(BandwidthRtcErrorCode.CONNECTION_CLOSED);
+        expect(onError.mock.calls.map(([error]: any[]) => error)).toContain(outcome.error);
+        expect(mic.stop).toHaveBeenCalled();
+        expect((brtc as any).publishedStreams.size).toBe(0);
+      };
+
+      test("R-135 (d) its offer was sent and waits for the answer", async () => {
+        const mic = capturedStream();
+        mockGateway.unanswered.add("offerSdp");
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        expect(offersOn(lastClient())).toHaveLength(1);
+
+        lastClient().drop(4409);
+        await flush();
+        expectTerminalAndReleased(await publishing, mic);
+      });
+
+      test("R-135 (d) it applies its answer", async () => {
+        const mic = capturedStream();
+        const pc = currentPeers()[0];
+        const original = pc.setRemoteDescription.bind(pc);
+        pc.setRemoteDescription = (d: any) => (d?.sdp === "v=0 answer" ? new Promise(() => {}) : original(d));
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        expect(offersOn(lastClient())).toHaveLength(1);
+
+        lastClient().drop(4409);
+        await flush();
+        expectTerminalAndReleased(await publishing, mic);
+      });
+
+      test("R-135 (d) it waits for the microphone", async () => {
+        const mic = localTrack("mic-captured");
+        let grant!: () => void;
+        getUserMedia.mockReturnValue(new Promise((resolve) => (grant = () => resolve(new FakeMediaStream("captured", [mic])))));
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+
+        lastClient().drop(4409);
+        await flush();
+        grant();
+        expectTerminalAndReleased(await publishing, mic);
+      });
     });
 
     test("R-135 (e) disconnect() while it is pending: publish() fails with the not-connected error and its media is released", async () => {
