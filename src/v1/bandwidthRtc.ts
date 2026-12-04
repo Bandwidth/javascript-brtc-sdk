@@ -72,6 +72,13 @@ const recoveringError = () => new BandwidthRtcError(RECOVERING_MESSAGE);
  */
 class PeerBuildAbandoned extends Error {}
 
+/**
+ * The SDK closed the peer connection a step was waiting on. Browsers never settle setRemoteDescription,
+ * createAnswer, setLocalDescription or createOffer (Firefox: getStats too) that are in flight when
+ * the connection is closed, so the SDK ends such a wait itself (see onPeer).
+ */
+class PeerClosed extends Error {}
+
 const HEARTBEAT_PING = "PING";
 const HEARTBEAT_PONG = "PONG";
 const DATA_CHANNEL_STATE_OPEN = "open";
@@ -137,6 +144,8 @@ export class BandwidthRtc {
   // Prevents concurrent modification to RTCPeerConnection state (can cause race conditions)
   private publishMutex: Mutex = new Mutex();
   private subscribeMutex: Mutex = new Mutex();
+  // One per peer connection a step has waited on: rejected when the SDK closes that connection
+  private peerClosedSignals = new WeakMap<RTCPeerConnection, { closed: Promise<never>; close: () => void }>();
   // init() is signaling-driven ("init" fires on every (re)open), so two closely-spaced
   // reconnects can otherwise run init() concurrently: the second overwrites
   // publishingPeerConnection/subscribingPeerConnection out from under the first, which is
@@ -735,14 +744,16 @@ export class BandwidthRtc {
     const subPc = this.subscribingPeerConnection;
     const pubPc = this.publishingPeerConnection;
     const [subReport, pubReport] = await Promise.all([
-      subPc?.getStats().catch((err) => {
-        complete = false;
-        logger.warn("getCallStats: subscribing getStats failed", err);
-      }),
-      pubPc?.getStats().catch((err) => {
-        complete = false;
-        logger.warn("getCallStats: publishing getStats failed", err);
-      }),
+      subPc &&
+        this.onPeer(subPc, subPc.getStats()).catch((err) => {
+          complete = false;
+          logger.warn("getCallStats: subscribing getStats failed", err);
+        }),
+      pubPc &&
+        this.onPeer(pubPc, pubPc.getStats()).catch((err) => {
+          complete = false;
+          logger.warn("getCallStats: publishing getStats failed", err);
+        }),
     ]);
 
     // With several audio streams (e.g. a conference), counters are summed and quality fields keep the worst/loudest value
@@ -932,8 +943,8 @@ export class BandwidthRtc {
     this.endCallStatsTraces("disconnect");
     this.stopHeartbeatWatchdogs();
     this.cleanupPublishedStreams();
-    this.publishingPeerConnection?.close();
-    this.subscribingPeerConnection?.close();
+    this.closePeer(this.publishingPeerConnection);
+    this.closePeer(this.subscribingPeerConnection);
     this.publishingPeerConnection = undefined;
     this.subscribingPeerConnection = undefined;
     this.closeRetainedSubscribingPeers();
@@ -1054,8 +1065,8 @@ export class BandwidthRtc {
   private handleSessionEnded() {
     this.endInCallStatsTrace("session ended");
     this.stopHeartbeatWatchdogs();
-    this.publishingPeerConnection?.close();
-    this.subscribingPeerConnection?.close();
+    this.closePeer(this.publishingPeerConnection);
+    this.closePeer(this.subscribingPeerConnection);
     this.publishingPeerConnection = undefined;
     this.subscribingPeerConnection = undefined;
     this.closeRetainedSubscribingPeers();
@@ -1087,14 +1098,14 @@ export class BandwidthRtc {
     for (const pc of [...this.retainedSubscribingPeers]) {
       if (!pc.getReceivers().some((receiver) => this.remoteStreams.holdsTrack(receiver.track))) {
         this.retainedSubscribingPeers.delete(pc);
-        pc.close();
+        this.closePeer(pc);
       }
     }
   }
 
   // The application's streams are ended or forgotten: nothing needs the retained connections
   private closeRetainedSubscribingPeers() {
-    this.retainedSubscribingPeers.forEach((pc) => pc.close());
+    this.retainedSubscribingPeers.forEach((pc) => this.closePeer(pc));
     this.retainedSubscribingPeers.clear();
   }
 
@@ -1167,11 +1178,25 @@ export class BandwidthRtc {
   // beforeSend runs right before the offer is sent, with no wait in between; a throw stops the send.
   // An application action uses it to send only on the socket it started on (connectionLostSince).
   private async negotiatePublishSdp(restartIce: boolean = false, beforeSend?: () => void): Promise<SdpAnswer> {
-    const localSdpOffer = await this.publishingPeerConnection!.createOffer({
-      offerToReceiveVideo: false,
-      offerToReceiveAudio: false,
-      iceRestart: restartIce,
-    });
+    const pc = this.publishingPeerConnection!;
+    let localSdpOffer: RTCSessionDescriptionInit;
+    try {
+      localSdpOffer = await this.onPeer(
+        pc,
+        pc.createOffer({
+          offerToReceiveVideo: false,
+          offerToReceiveAudio: false,
+          iceRestart: restartIce,
+        }),
+      );
+    } catch (err) {
+      // Closed before the offer existed: nothing was sent. An application action fails as one whose
+      // connection was lost (beforeSend throws that error) rather than with the bare close.
+      if (err instanceof PeerClosed) {
+        beforeSend?.();
+      }
+      throw err;
+    }
 
     // Diagnostic only: if an audio m-line is offered without telephone-event, DTMF
     // can never negotiate for this session regardless of how long sendDtmf waits.
@@ -1199,12 +1224,15 @@ export class BandwidthRtc {
     beforeSend?.();
     const remoteSdpAnswer = await this.signaling.offerSdp(PEER_CONNECTION_TYPE_PUBLISH, localSdpOffer.sdp!);
 
-    await this.publishingPeerConnection!.setLocalDescription(localSdpOffer);
+    await this.onPeer(pc, pc.setLocalDescription(localSdpOffer));
     logger.debug("remoteSdpAnswer", remoteSdpAnswer);
-    await this.publishingPeerConnection!.setRemoteDescription({
-      type: "answer",
-      sdp: remoteSdpAnswer.sdpAnswer,
-    });
+    await this.onPeer(
+      pc,
+      pc.setRemoteDescription({
+        type: "answer",
+        sdp: remoteSdpAnswer.sdpAnswer,
+      }),
+    );
 
     return remoteSdpAnswer;
   }
@@ -1254,21 +1282,25 @@ export class BandwidthRtc {
           return;
         }
 
-        if (!this.publishingPeerConnection) {
+        const pc = this.publishingPeerConnection;
+        if (!pc) {
           throw new BandwidthRtcError("No publishing RTCPeerConnection, cannot handle SDP offer");
         }
 
-        await this.publishingPeerConnection!.setRemoteDescription({
-          type: "offer",
-          sdp: offer.sdpOffer,
-        });
+        await this.onPeer(
+          pc,
+          pc.setRemoteDescription({
+            type: "offer",
+            sdp: offer.sdpOffer,
+          }),
+        );
 
-        let localSdpAnswer = await this.publishingPeerConnection!.createAnswer();
+        let localSdpAnswer = await this.onPeer(pc, pc.createAnswer());
         if (!localSdpAnswer.sdp) {
           throw new BandwidthRtcError(`RTCPeerConnection.createAnswer returned ${JSON.stringify(localSdpAnswer)}`);
         }
 
-        await this.publishingPeerConnection!.setLocalDescription(localSdpAnswer);
+        await this.onPeer(pc, pc.setLocalDescription(localSdpAnswer));
         if (this.answerIsStale(socketId)) {
           return;
         }
@@ -1312,7 +1344,10 @@ export class BandwidthRtc {
 
         const remoteSdpOffer = subscribeSdpOffer.sdpOffer;
 
-        if (!this.subscribingPeerConnection) {
+        // The offer is applied to the connection it was meant for, even if a rebuild installs
+        // another one while it is being applied
+        const pc = this.subscribingPeerConnection;
+        if (!pc) {
           throw new BandwidthRtcError("No subscribing RTCPeerConnection, cannot handle SDP offer");
         }
 
@@ -1322,17 +1357,20 @@ export class BandwidthRtc {
 
         await this.stashPreRenegotiationCallStats();
 
-        await this.subscribingPeerConnection!.setRemoteDescription({
-          type: "offer",
-          sdp: remoteSdpOffer,
-        });
+        await this.onPeer(
+          pc,
+          pc.setRemoteDescription({
+            type: "offer",
+            sdp: remoteSdpOffer,
+          }),
+        );
 
-        let localSdpAnswer = await this.subscribingPeerConnection!.createAnswer();
+        let localSdpAnswer = await this.onPeer(pc, pc.createAnswer());
         if (!localSdpAnswer.sdp) {
           throw new BandwidthRtcError(`RTCPeerConnection.createAnswer returned ${JSON.stringify(localSdpAnswer)}`);
         }
 
-        await this.subscribingPeerConnection!.setLocalDescription(localSdpAnswer);
+        await this.onPeer(pc, pc.setLocalDescription(localSdpAnswer));
         if (this.answerIsStale(socketId)) {
           return;
         }
@@ -1471,7 +1509,7 @@ export class BandwidthRtc {
     } catch (err) {
       // A call that failed because its socket went away is the same as finding the socket gone
       if (err instanceof PeerBuildAbandoned || this.signaling.socketId !== socketId) {
-        abandonedWith.filter((pc) => pc !== this.publishingPeerConnection).forEach((pc) => pc.close());
+        abandonedWith.filter((pc) => pc !== this.publishingPeerConnection).forEach((pc) => this.closePeer(pc));
         throw err instanceof PeerBuildAbandoned ? err : new PeerBuildAbandoned(`The socket this peer connection build was for is gone: ${err}`);
       }
       throw err;
@@ -1516,7 +1554,7 @@ export class BandwidthRtc {
     this.publishingPeerConnectionSdpRevision = 0;
     // A reconnect re-runs init() against a fresh offer; the previous peer connection (if any)
     // is already dead on the far end, but nothing local closes it, so it leaks otherwise.
-    this.publishingPeerConnection?.close();
+    this.closePeer(this.publishingPeerConnection);
     this.publishingPeerConnection = undefined;
     const publishing = await this.setupPeerConnection(
       PEER_CONNECTION_TYPE_PUBLISH,
@@ -1872,6 +1910,39 @@ export class BandwidthRtc {
     }
   }
 
+  /**
+   * Waits for a step on pc, or until the SDK closes pc, whichever comes first; then it fails with
+   * PeerClosed. A step in flight when its connection is closed is never settled by the browser, and
+   * the offer handlers and negotiations wait under a lock: without this, a disconnect(), a session
+   * end or a rebuild that closes the connection would leave the lock held for every later offer
+   * and publish on this instance. The bound is the connection's own end, not a timer.
+   */
+  private onPeer<T>(pc: RTCPeerConnection, step: Promise<T>): Promise<T> {
+    return Promise.race([step, this.peerClosedSignal(pc).closed]);
+  }
+
+  private peerClosedSignal(pc: RTCPeerConnection) {
+    let signal = this.peerClosedSignals.get(pc);
+    if (!signal) {
+      let close: () => void = () => undefined;
+      const closed = new Promise<never>((_, reject) => (close = () => reject(new PeerClosed("The peer connection was closed"))));
+      // Only ever observed through onPeer's race; never an unhandled rejection on its own
+      closed.catch(() => undefined);
+      signal = { closed, close };
+      this.peerClosedSignals.set(pc, signal);
+    }
+    return signal;
+  }
+
+  // The SDK closes its peer connections only here, so every step waiting on one through onPeer ends
+  private closePeer(pc?: RTCPeerConnection) {
+    if (!pc) {
+      return;
+    }
+    pc.close();
+    this.peerClosedSignal(pc).close();
+  }
+
   // Throws PeerBuildAbandoned when the socket a build was started for is no longer the session's
   private assertSocketCurrent(socketId: number) {
     if (this.signaling.socketId !== socketId) {
@@ -1930,13 +2001,16 @@ export class BandwidthRtc {
     logger.debug("Initial SDP offer", initialSdpOffer);
     if (initialSdpOffer != undefined) {
       logger.debug("Setting initial SDP offer", initialSdpOffer);
-      await peerConnection.setRemoteDescription({
-        type: "offer",
-        sdp: initialSdpOffer,
-      });
-      let answerSdp = await peerConnection.createAnswer();
+      await this.onPeer(
+        peerConnection,
+        peerConnection.setRemoteDescription({
+          type: "offer",
+          sdp: initialSdpOffer,
+        }),
+      );
+      let answerSdp = await this.onPeer(peerConnection, peerConnection.createAnswer());
       logger.debug("Creating initial SDP answer", answerSdp);
-      await peerConnection.setLocalDescription(answerSdp);
+      await this.onPeer(peerConnection, peerConnection.setLocalDescription(answerSdp));
       if (socketId !== undefined) {
         this.assertSocketCurrent(socketId);
       }
