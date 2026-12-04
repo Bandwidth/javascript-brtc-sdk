@@ -125,6 +125,9 @@ class Signaling extends EventEmitter {
   // Ends connect()'s own retries before the setup is answered once recoveryWindowMs has passed
   // since the first of them failed
   private setupRetryTimer?: ReturnType<typeof setTimeout>;
+  // A recovery attempt's socket until the gateway's answer to its recoverSession is taken (rebuildOn):
+  // nothing but that attempt's own requests is written there before then
+  private socketAwaitingRecovery: JsonRpcClient | null = null;
   // Supplies the stream ids recoverSession carries; set by the owner of the peer connections
   private recoverSessionParams: () => RecoverSessionParams = () => ({ publishStreamIds: [], subscribeStreams: [] });
 
@@ -641,6 +644,7 @@ class Signaling extends EventEmitter {
 
   /** The gateway answered on this socket: rebuild the peer connections from its offers. */
   private rebuildOn(ws: JsonRpcClient, result: RecoverSessionResult) {
+    this.socketAwaitingRecovery = null;
     if (this.leaveRequested) {
       this._disconnect(true);
       return;
@@ -676,6 +680,7 @@ class Signaling extends EventEmitter {
     });
     this.ws = ws;
     this.socketGeneration++;
+    this.socketAwaitingRecovery = ws;
     this.forwardGatewayEvents(ws);
     ws.on("ready", (readyMetadata: ReadyMetadata) => {
       // The session's first gateway ready was lost with its setup socket, so this one is the
@@ -762,6 +767,7 @@ class Signaling extends EventEmitter {
     }
     this.ws = null;
     this.socketGeneration++;
+    this.socketAwaitingRecovery = null;
     this.isReady = false;
   }
 
@@ -885,8 +891,10 @@ class Signaling extends EventEmitter {
     return Boolean((this.ws as any)?.ready);
   }
 
+  // The batcher's timer belongs to the client, not to a socket. A batch due while a recovery attempt's
+  // socket waits for its recoverSession answer is dropped, like one due with no socket open.
   private sendDiagnostics(diagnostics: Diagnostics): Promise<void> {
-    if (!this.socketOpen) {
+    if (!this.socketOpen || this.ws === this.socketAwaitingRecovery) {
       return Promise.resolve();
     }
     logger.debug(`Calling "deviceDiagnostics"`);

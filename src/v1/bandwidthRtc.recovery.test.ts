@@ -2035,6 +2035,143 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(methods(lastClient()).filter((m: string) => m === "hangupConnection")).toHaveLength(1);
     });
 
+    describe("R-117 (f) an action in flight across the loss: its request is written on no socket of the recovery, and is not sent later", () => {
+      const offersOn = (client: any) => client.calls.filter((call: any) => call.method === "offerSdp");
+      // getUserMedia answers only when the test grants it
+      const pendingMicrophone = () => {
+        const mic = localTrack("mic-captured");
+        let grant!: () => void;
+        getUserMedia.mockReturnValue(new Promise((resolve) => (grant = () => resolve(new FakeMediaStream("captured", [mic])))));
+        return { mic, grant: () => grant() };
+      };
+      // The current socket is lost; the next attempt's socket opens and waits for its recoverSession reply
+      async function loseAndAwaitReply() {
+        mockGateway.held.add("recoverSession");
+        lastClient().drop(1006);
+        const attempt = lastClient();
+        attempt.open();
+        await flush();
+        return attempt;
+      }
+      async function answerRecoverSession() {
+        mockGateway.held.clear();
+        mockGateway.releases.splice(0).forEach((release) => release());
+        await flush();
+      }
+
+      test("R-117 (f) publish() waiting for the microphone at the loss, granted before the recoverSession reply: fails with the recovering error, no offer on the attempt's socket, the capture stopped, nothing republished", async () => {
+        const { mic, grant } = pendingMicrophone();
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        const attempt = await loseAndAwaitReply();
+
+        grant();
+        expectRecovering(await publishing);
+        expect(offersOn(attempt)).toEqual([]);
+        expect(mic.stop).toHaveBeenCalled();
+
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        // The rebuild's own requests only: recoverSession and its answers; no offer (nothing to republish)
+        expect(methods(attempt)).toEqual(["recoverSession", "answerSdp", "answerSdp"]);
+        expect(currentPeers()[0].transceivers).toEqual([]);
+      });
+
+      test("R-117 (f) publish() whose wait for the microphone outlasts the whole recovery: fails with the not-connected error, never sent, not presented at the next loss", async () => {
+        const { mic, grant } = pendingMicrophone();
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        await loseAndRecover();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        const attempt = lastClient();
+
+        grant();
+        const outcome = await publishing;
+        expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+        expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
+        expect(offersOn(attempt)).toEqual([]);
+        expect(mic.stop).toHaveBeenCalled();
+
+        await loseAndRecover();
+        expect(lastClient().calls[0].params.publishStreamIds).toEqual([]);
+      });
+
+      test("R-117 (f) publish() waiting for the publish lock at the loss: fails with the recovering error, not presented or republished; the publish whose offer was written keeps today's behaviour", async () => {
+        // local-1's offer is written on the session's socket and its reply is lost with that socket
+        mockGateway.unanswered.add("offerSdp");
+        const first = settled(publishLocal("local-1"));
+        await flush();
+        const second = settled(publishLocal("local-2"));
+        await flush();
+        mockGateway.unanswered.clear();
+        lastClient().drop(1006);
+        const attempt = lastClient();
+
+        expect((await first).error).toBeDefined();
+        expectRecovering(await second);
+        expect(offersOn(attempt)).toEqual([]);
+        attempt.open();
+        await flush();
+
+        expect(recovered).toHaveBeenCalledTimes(1);
+        expect(attempt.calls[0].params.publishStreamIds).toEqual(["local-1"]);
+        expect(currentPeers()[0].transceivers.map((t: any) => t.streams[0].id)).toEqual(["local-1"]);
+      });
+
+      test("R-117 (f) publish() of the app's stream waiting for its offer to be created at the loss: fails with the recovering error, no offer on the attempt's socket, the app's tracks not stopped, nothing republished", async () => {
+        const pc = currentPeers()[0];
+        let offerCreated!: () => void;
+        pc.createOffer = () => new Promise((resolve) => (offerCreated = () => resolve({ type: "offer", sdp: "v=0 offer" })));
+        const local = new FakeMediaStream("local-2", [localTrack("mic-local-2")]);
+        const publishing = settled(brtc.publish(local as any));
+        await flush();
+        const attempt = await loseAndAwaitReply();
+
+        offerCreated();
+        expectRecovering(await publishing);
+        expect(offersOn(attempt)).toEqual([]);
+        expect(local.getTracks()[0].stop).not.toHaveBeenCalled();
+
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        // The rebuild's own requests only: recoverSession and its answers; no offer (nothing to republish)
+        expect(methods(attempt)).toEqual(["recoverSession", "answerSdp", "answerSdp"]);
+        expect(currentPeers()[0].transceivers).toEqual([]);
+      });
+
+      test("R-117 (f) unpublish() waiting for the publish peer at the loss, which connects before the recoverSession reply: fails with the recovering error, no offer on the attempt's socket, the local release stands", async () => {
+        const local = await publishLocal("local-1");
+        const pc = currentPeers()[0];
+        pc.connectionState = "connecting";
+        const unpublishing = settled(brtc.unpublish("local-1"));
+        await flush();
+        expect(local.getTracks()[0].stop).toHaveBeenCalled();
+        const attempt = await loseAndAwaitReply();
+        expect(attempt.calls[0].params.publishStreamIds).toEqual([]);
+
+        pc.connectionState = "connected";
+        await jest.advanceTimersByTimeAsync(100);
+        expectRecovering(await unpublishing);
+        expect(offersOn(attempt)).toEqual([]);
+
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        // The rebuild's own requests only: recoverSession and its answers; no offer (nothing to republish)
+        expect(methods(attempt)).toEqual(["recoverSession", "answerSdp", "answerSdp"]);
+      });
+
+      test("R-117 (f) the diagnostics batch is not written on an attempt's socket before its recoverSession reply; after the recovery it is", async () => {
+        const attempt = await loseAndAwaitReply();
+        await jest.advanceTimersByTimeAsync(300_000);
+        expect(attempt.notifications).toEqual([]);
+
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        await jest.advanceTimersByTimeAsync(300_000);
+        expect(attempt.notifications).toEqual(["deviceDiagnostics"]);
+      });
+    });
+
     test("R-62 unpublish during the recovery releases local media at once; later attempts omit it", async () => {
       const local = await publishLocal("local-1");
       await publishLocal("local-2");
