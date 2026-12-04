@@ -756,6 +756,12 @@ class Signaling extends EventEmitter {
     // setAutoReconnect(false) does not cancel.
     clearTimeout((this.ws as any).reconnect_timer_id);
     this.ws.removeAllListeners();
+    // Every request still waiting on this socket fails now, with the not-connected error: a session's
+    // end, or a socket replaced by a reconnection, ends them. close() below only starts the closing
+    // handshake, and on a dead network the browser may not report the close (which would fail them)
+    // for a long time, while an offer's reply can be awaited under a lock. Nothing is retried, and
+    // nothing waiting here is ever written on another socket.
+    this.ws.failPendingCalls((method) => new BandwidthRtcError(`Cannot call "${method}": not connected`));
     // rpc-websockets drops its socket as soon as the server closes it, so there is
     // nothing left to close on a server-initiated disconnect.
     if ((this.ws as any).socket) {
