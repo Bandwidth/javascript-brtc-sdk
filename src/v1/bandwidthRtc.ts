@@ -1744,132 +1744,9 @@ export class BandwidthRtc {
     this.assertSocketCurrent(socketId);
     this.publishingPeerConnection = publishing;
 
-    let streamTracks: Map<MediaStream, Set<MediaStreamTrack>> = new Map();
-
-    const subscriptionOnTrackHandler = (event: RTCTrackEvent) => {
-      logger.debug("ontrack", event);
-      const track: MediaStreamTrack = event.track;
-
-      track.onmute = (event) => {
-        logger.debug("onmute", event.target);
-      };
-
-      track.onunmute = (event) => {
-        logger.debug("onunmute", event.target);
-      };
-
-      track.onended = (event) => {
-        logger.debug("onended", event.target);
-      };
-
-      for (let stream of event.streams) {
-        logger.debug("Stream");
-
-        let availableTracks = streamTracks.get(stream);
-        if (!availableTracks) {
-          availableTracks = new Set();
-          streamTracks.set(stream, availableTracks);
-        }
-        availableTracks.add(track);
-
-        stream.onremovetrack = (event) => {
-          logger.debug("onremovetrack", event);
-          let removedTrack = event.track;
-          let deleteResult = availableTracks?.delete(removedTrack);
-          if (!deleteResult) {
-            return;
-          }
-          if (availableTracks?.size !== 0) {
-            logger.debug("Waiting on tracks to end", availableTracks);
-            return;
-          }
-          // The gateway removed this call's subscribe track and re-offered, so the
-          // m-section went inactive: the stream is unavailable. Each call uses a
-          // unique stream, so clean up its entry as we fire.
-          streamTracks.delete(stream);
-          // After a recovery the application holds the original stream object, not this one
-          const appStream = this.remoteStreams.ended(stream, removedTrack);
-          if (!appStream) {
-            return;
-          }
-          if (this.activeCallStreamIds.delete(stream.id) && this.activeCallStreamIds.size === 0) {
-            this.endInCallStatsTrace(CALL_ENDED_REASON);
-          }
-          if (this.heldAnnouncements.delete(appStream.id)) {
-            logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
-            return;
-          }
-          if (this.signaling.isRecovering) {
-            // A call the application holds ended while the session is being recovered, for example
-            // one the recovery brought back and the next offer then removed: it is reported with the
-            // rest of the recovery's outcome, at its completion or at the session's terminal end
-            logger.info(`Call stream ${appStream.id} ended during the recovery`);
-            this.endedDuringRecovery.push(appStream);
-            return;
-          }
-          logger.debug("onStreamUnavailable", stream.id);
-          this.streamUnavailableHandler?.({
-            mediaTypes: [MediaType.AUDIO],
-            mediaStream: appStream,
-          });
-        };
-      }
-
-      // The gateway adds a fresh subscribe track per call and rides that call's
-      // caller identity on the same offer, keyed by track id. ontrack firing means
-      // the offer gained an active m-section — the stream is now available.
-      const stream = event.streams[0];
-      if (!stream) {
-        logger.debug("ontrack fired with no associated stream, not firing onStreamAvailable");
-        return;
-      }
-      const { isNew } = this.remoteStreams.present(stream, track, event.transceiver?.mid);
-      if (!isNew) {
-        // A stream the application already holds: its new track was rewired into that same object,
-        // and onStreamRecovered reports it once the offer is applied. No second onStreamAvailable.
-        const wasIdle = this.activeCallStreamIds.size === 0;
-        this.activeCallStreamIds.add(stream.id);
-        if (wasIdle) {
-          this.startInCallStatsTrace();
-        }
-        return;
-      }
-      // The stream id names this call alone, so its entry wins; each entry is used once
-      let metadata = this.subscribeStreamMetadata.get(stream.id) ?? this.subscribeTrackMetadata.get(track.id);
-      this.subscribeStreamMetadata.delete(stream.id);
-      if (metadata) {
-        this.subscribeTrackMetadata.delete(track.id);
-      } else if (this.subscribeTrackMetadata.size === 1) {
-        // The offer's msid track id normally equals the browser's track.id, but
-        // guard against a browser that rewrites it: a call adds exactly one track
-        // and rides exactly one metadata entry, so the sole pending entry is ours.
-        const [onlyTrackId] = this.subscribeTrackMetadata.keys();
-        metadata = this.subscribeTrackMetadata.get(onlyTrackId);
-        this.subscribeTrackMetadata.delete(onlyTrackId);
-      }
-      const wasIdle = this.activeCallStreamIds.size === 0;
-      this.activeCallStreamIds.add(stream.id);
-      if (wasIdle) {
-        this.startInCallStatsTrace();
-      }
-      const announcement: RtcStream = {
-        mediaTypes: [MediaType.AUDIO],
-        mediaStream: stream,
-        from: metadata?.from,
-        fromType: metadata?.fromType,
-        // Gateways deployed before the field was always written leave it out when it is false
-        autoAccepted: metadata?.autoAccepted ?? false,
-        tags: metadata?.tags,
-      };
-      if (this.signaling.isRecovering) {
-        // The offer is applied and answered now; only the announcement waits for the recovery to complete
-        logger.debug("onStreamAvailable held until the recovery completes", stream.id, metadata);
-        this.heldAnnouncements.set(stream.id, announcement);
-        return;
-      }
-      logger.debug("onStreamAvailable", stream.id, metadata);
-      this.streamAvailableHandler?.(announcement);
-    };
+    // The call streams of this build's subscribing connection, each with the tracks it still has
+    const streamTracks: Map<MediaStream, Set<MediaStreamTrack>> = new Map();
+    const subscriptionOnTrackHandler = (event: RTCTrackEvent) => this.onSubscribeTrack(event, streamTracks);
     if (isRecovery) {
       this.remoteStreams.beginRebuild();
     }
@@ -1900,6 +1777,146 @@ export class BandwidthRtc {
     if (isReconnect) {
       await this.republishStreams(socketId);
     }
+  }
+
+  /**
+   * ontrack of a subscribing peer connection: a call stream is available. A stream the application
+   * already holds had its new track rewired into it (reported by onStreamRecovered once the offer is
+   * applied); a new one is announced with onStreamAvailable, or, during a recovery, held until the
+   * recovery completes. streamTracks belongs to the build that created the connection.
+   */
+  private onSubscribeTrack(event: RTCTrackEvent, streamTracks: Map<MediaStream, Set<MediaStreamTrack>>) {
+    logger.debug("ontrack", event);
+    const track: MediaStreamTrack = event.track;
+
+    track.onmute = (event) => {
+      logger.debug("onmute", event.target);
+    };
+
+    track.onunmute = (event) => {
+      logger.debug("onunmute", event.target);
+    };
+
+    track.onended = (event) => {
+      logger.debug("onended", event.target);
+    };
+
+    for (let stream of event.streams) {
+      logger.debug("Stream");
+
+      const availableTracks = streamTracks.get(stream) ?? new Set<MediaStreamTrack>();
+      streamTracks.set(stream, availableTracks);
+      availableTracks.add(track);
+
+      stream.onremovetrack = (removeEvent) => this.onSubscribeTrackRemoved(removeEvent, stream, availableTracks, streamTracks);
+    }
+
+    // The gateway adds a fresh subscribe track per call and rides that call's
+    // caller identity on the same offer, keyed by track id. ontrack firing means
+    // the offer gained an active m-section — the stream is now available.
+    const stream = event.streams[0];
+    if (!stream) {
+      logger.debug("ontrack fired with no associated stream, not firing onStreamAvailable");
+      return;
+    }
+    const { isNew } = this.remoteStreams.present(stream, track, event.transceiver?.mid);
+    if (!isNew) {
+      // A stream the application already holds: its new track was rewired into that same object,
+      // and onStreamRecovered reports it once the offer is applied. No second onStreamAvailable.
+      const wasIdle = this.activeCallStreamIds.size === 0;
+      this.activeCallStreamIds.add(stream.id);
+      if (wasIdle) {
+        this.startInCallStatsTrace();
+      }
+      return;
+    }
+    // The stream id names this call alone, so its entry wins; each entry is used once
+    let metadata = this.subscribeStreamMetadata.get(stream.id) ?? this.subscribeTrackMetadata.get(track.id);
+    this.subscribeStreamMetadata.delete(stream.id);
+    if (metadata) {
+      this.subscribeTrackMetadata.delete(track.id);
+    } else if (this.subscribeTrackMetadata.size === 1) {
+      // The offer's msid track id normally equals the browser's track.id, but
+      // guard against a browser that rewrites it: a call adds exactly one track
+      // and rides exactly one metadata entry, so the sole pending entry is ours.
+      const [onlyTrackId] = this.subscribeTrackMetadata.keys();
+      metadata = this.subscribeTrackMetadata.get(onlyTrackId);
+      this.subscribeTrackMetadata.delete(onlyTrackId);
+    }
+    const wasIdle = this.activeCallStreamIds.size === 0;
+    this.activeCallStreamIds.add(stream.id);
+    if (wasIdle) {
+      this.startInCallStatsTrace();
+    }
+    const announcement: RtcStream = {
+      mediaTypes: [MediaType.AUDIO],
+      mediaStream: stream,
+      from: metadata?.from,
+      fromType: metadata?.fromType,
+      // Gateways deployed before the field was always written leave it out when it is false
+      autoAccepted: metadata?.autoAccepted ?? false,
+      tags: metadata?.tags,
+    };
+    if (this.signaling.isRecovering) {
+      // The offer is applied and answered now; only the announcement waits for the recovery to complete
+      logger.debug("onStreamAvailable held until the recovery completes", stream.id, metadata);
+      this.heldAnnouncements.set(stream.id, announcement);
+      return;
+    }
+    logger.debug("onStreamAvailable", stream.id, metadata);
+    this.streamAvailableHandler?.(announcement);
+  }
+
+  /**
+   * onremovetrack of a call stream on a subscribing peer connection. Once the stream has no track
+   * left the call has ended: onStreamUnavailable, or, during a recovery, reported with the
+   * recovery's outcome; a call whose announcement is still held is dropped instead.
+   */
+  private onSubscribeTrackRemoved(
+    event: MediaStreamTrackEvent,
+    stream: MediaStream,
+    availableTracks: Set<MediaStreamTrack>,
+    streamTracks: Map<MediaStream, Set<MediaStreamTrack>>,
+  ) {
+    logger.debug("onremovetrack", event);
+    let removedTrack = event.track;
+    let deleteResult = availableTracks.delete(removedTrack);
+    if (!deleteResult) {
+      return;
+    }
+    if (availableTracks.size !== 0) {
+      logger.debug("Waiting on tracks to end", availableTracks);
+      return;
+    }
+    // The gateway removed this call's subscribe track and re-offered, so the
+    // m-section went inactive: the stream is unavailable. Each call uses a
+    // unique stream, so clean up its entry as we fire.
+    streamTracks.delete(stream);
+    // After a recovery the application holds the original stream object, not this one
+    const appStream = this.remoteStreams.ended(stream, removedTrack);
+    if (!appStream) {
+      return;
+    }
+    if (this.activeCallStreamIds.delete(stream.id) && this.activeCallStreamIds.size === 0) {
+      this.endInCallStatsTrace(CALL_ENDED_REASON);
+    }
+    if (this.heldAnnouncements.delete(appStream.id)) {
+      logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
+      return;
+    }
+    if (this.signaling.isRecovering) {
+      // A call the application holds ended while the session is being recovered, for example
+      // one the recovery brought back and the next offer then removed: it is reported with the
+      // rest of the recovery's outcome, at its completion or at the session's terminal end
+      logger.info(`Call stream ${appStream.id} ended during the recovery`);
+      this.endedDuringRecovery.push(appStream);
+      return;
+    }
+    logger.debug("onStreamUnavailable", stream.id);
+    this.streamUnavailableHandler?.({
+      mediaTypes: [MediaType.AUDIO],
+      mediaStream: appStream,
+    });
   }
 
   // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. inCompletionBatch:
