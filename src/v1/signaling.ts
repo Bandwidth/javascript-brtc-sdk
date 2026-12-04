@@ -709,7 +709,8 @@ class Signaling extends EventEmitter {
     const socket = this.socketGeneration;
     const disconnects = this.disconnectRequests;
     if (notify) {
-      this.emit("sessionEnded");
+      // With the error the application is about to get, for anything still waiting on the session
+      this.emit("sessionEnded", error);
     }
     // The application's stream callbacks run inside that event. A disconnect() made there has
     // already ended the session, and the application hears nothing more about it, even if it then
