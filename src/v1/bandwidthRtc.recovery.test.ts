@@ -2143,7 +2143,7 @@ describe("bandwidthRtcV1 session recovery", () => {
         expect(currentPeers()[0].transceivers).toEqual([]);
       });
 
-      test("R-117 (f) unpublish() waiting for the publish peer at the loss, which connects before the recoverSession reply: fails with the recovering error, no offer on the attempt's socket, the local release stands", async () => {
+      test("R-117 (f) R-62 unpublish() waiting for the publish peer at the loss, which connects before the recoverSession reply: resolves with its local release, as during a recovery, and no offer on the attempt's socket", async () => {
         const local = await publishLocal("local-1");
         const pc = currentPeers()[0];
         pc.connectionState = "connecting";
@@ -2155,7 +2155,7 @@ describe("bandwidthRtcV1 session recovery", () => {
 
         pc.connectionState = "connected";
         await jest.advanceTimersByTimeAsync(100);
-        expectRecovering(await unpublishing);
+        expect(await unpublishing).toEqual({ value: undefined });
         expect(offersOn(attempt)).toEqual([]);
 
         await answerRecoverSession();
@@ -2173,6 +2173,65 @@ describe("bandwidthRtcV1 session recovery", () => {
         expect(recovered).toHaveBeenCalledTimes(1);
         await jest.advanceTimersByTimeAsync(300_000);
         expect(attempt.notifications).toEqual(["deviceDiagnostics"]);
+      });
+
+      // The gateway's re-offer came on the lost socket; the SDK was still applying it when the
+      // connection went. Its answer is dropped, like an offer found stale at the gate.
+      async function answerStraddlesLoss(peerIndex: number, offer: object) {
+        const pc = currentPeers()[peerIndex];
+        let answerCreated!: () => void;
+        pc.createAnswer = () => new Promise((resolve) => (answerCreated = () => resolve({ type: "answer", sdp: "v=0 answer" })));
+        lastClient().emit("sdpOffer", offer);
+        await flush();
+        const attempt = await loseAndAwaitReply();
+        answerCreated();
+        await flush();
+        return attempt;
+      }
+
+      test("R-117 (f) a subscribe re-offer being applied at the loss: its answerSdp is not written on the attempt's socket; the recovery completes", async () => {
+        const attempt = await answerStraddlesLoss(1, { sdpOffer: "v=0 subscribe-reoffer", sdpRevision: ++revision });
+        expect(methods(attempt)).toEqual(["recoverSession"]);
+
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        // The rebuild's own answers only
+        expect(methods(attempt)).toEqual(["recoverSession", "answerSdp", "answerSdp"]);
+      });
+
+      test("R-117 (f) a publish re-offer being applied at the loss: its answerSdp is not written on the attempt's socket; the recovery completes", async () => {
+        const attempt = await answerStraddlesLoss(0, { peerType: "publish", sdpOffer: "v=0 publish-reoffer", sdpRevision: 1 });
+        expect(methods(attempt)).toEqual(["recoverSession"]);
+
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        expect(methods(attempt)).toEqual(["recoverSession", "answerSdp", "answerSdp"]);
+      });
+
+      test("R-117 (f) a rebuild's republish waiting for its publish peer when the connection is lost again: its offer is not written on the next attempt's socket", async () => {
+        await publishLocal("local-1");
+        mockGateway.peerState = "connecting";
+        await loseAndRecover();
+        expect((brtc as any).signaling.isRebuilding).toBe(true);
+        const rebuilt = currentPeers()[0];
+        expect(offersOn(lastClient())).toEqual([]);
+
+        lastClient().drop(1006);
+        await jest.advanceTimersByTimeAsync(P);
+        // The next attempt's socket opens and waits for its recoverSession answer
+        mockGateway.held.add("recoverSession");
+        const attempt = lastClient();
+        attempt.open();
+        await flush();
+        rebuilt.connectionState = "connected";
+        await jest.advanceTimersByTimeAsync(100);
+        expect(offersOn(attempt)).toEqual([]);
+
+        mockGateway.peerState = "connected";
+        await answerRecoverSession();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        // The second rebuild re-publishes local-1 itself, once, after its answer
+        expect(offersOn(attempt)).toHaveLength(1);
       });
     });
 

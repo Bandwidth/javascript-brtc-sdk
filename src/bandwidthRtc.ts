@@ -76,10 +76,11 @@ class BandwidthRtc {
    * `CONNECT_FAILED` (a retry already open when the window ends goes on). A connection closed with any
    * other code before the setup is answered rejects it at once, the same way. After the setup answer a
    * lost connection is recovered (see README, "Session recovery"); a call still waiting for `ready`
-   * then settles with that recovery. An action still in progress inside the SDK when the connection
-   * is lost (a `publish()` or `unpublish()` waiting for media, the publish connection or its offer) is
-   * never sent on a later connection: it fails with `Not connected: recovering`, or with a
-   * not-connected error if the session is already back or over.
+   * then settles with that recovery. A `publish()` still in progress inside the SDK when the
+   * connection is lost (waiting for media, the publish lock or its offer) is never sent on a later
+   * connection: it fails with `Not connected: recovering`, or with a not-connected error if the
+   * session is already back or over. An `unpublish()` always succeeds locally; one in progress at the
+   * loss resolves with its local release, and its request is never sent.
    * @param authParams connection credentials
    * @param options additional connection options; usually unnecessary
    */
