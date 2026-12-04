@@ -263,10 +263,11 @@ export class BandwidthRtc {
    * `CONNECT_FAILED` (a retry already open when the window ends goes on). A connection closed with any
    * other code before the setup is answered rejects it at once, the same way. After the setup answer a
    * lost connection is recovered (see README, "Session recovery"); a call still waiting for `ready`
-   * then settles with that recovery. An action still in progress inside the SDK when the connection
-   * is lost (a `publish()` or `unpublish()` waiting for media, the publish connection or its offer) is
-   * never sent on a later connection: it fails with `Not connected: recovering`, or with a
-   * not-connected error if the session is already back or over.
+   * then settles with that recovery. A `publish()` still in progress inside the SDK when the
+   * connection is lost (waiting for media, the publish lock or its offer) is never sent on a later
+   * connection: it fails with `Not connected: recovering`, or with a not-connected error if the
+   * session is already back or over. An `unpublish()` always succeeds locally; one in progress at the
+   * loss resolves with its local release, and its request is never sent.
    * @param authParams connection credentials
    * @param options additional connection options; usually unnecessary
    */
@@ -575,12 +576,12 @@ export class BandwidthRtc {
         }
       });
     } catch (err) {
-      // The connection was lost while this unpublish waited: it fails like an action made during the
-      // recovery, and is not sent later. The local release stands, and a recovery presents only the
-      // streams still published.
-      const lost = this.connectionLostSince(socketId, "offerSdp");
-      if (lost) {
-        throw lost;
+      // The connection was lost while this unpublish waited. As for an unpublish made during a
+      // recovery, the local release is the whole of it: it succeeds, its offer is never sent, and a
+      // recovery presents only the streams still published.
+      if (this.connectionLostSince(socketId, "offerSdp")) {
+        logger.info("unpublish: the connection was lost before the renegotiation; released locally", err);
+        return;
       }
       throw new BandwidthRtcError(`Stream(s) were unpublished locally, but renegotiation with the gateway failed: ${err}`);
     }
@@ -1216,9 +1217,9 @@ export class BandwidthRtc {
         return;
       }
       if (offer.peerType === PEER_CONNECTION_TYPE_PUBLISH) {
-        await this.handlePublishSdpOffer(offer);
+        await this.handlePublishSdpOffer(offer, socketId);
       } else {
-        await this.handleSubscribeSdpOffer(offer);
+        await this.handleSubscribeSdpOffer(offer, socketId);
       }
     } finally {
       this.offersInProgress--;
@@ -1229,7 +1230,7 @@ export class BandwidthRtc {
 
   // A gateway-initiated ICE restart on the publishing connection (see handleSdpOffer). Runs
   // under publishMutex so it can't interleave with the SDK's own offerPublishSdp negotiations.
-  private async handlePublishSdpOffer(offer: SubscribeSdpOffer): Promise<void> {
+  private async handlePublishSdpOffer(offer: SubscribeSdpOffer, socketId: number): Promise<void> {
     try {
       await this.publishMutex.runExclusive(async () => {
         logger.info("Received publish SDP offer", offer);
@@ -1256,6 +1257,9 @@ export class BandwidthRtc {
         }
 
         await this.publishingPeerConnection!.setLocalDescription(localSdpAnswer);
+        if (this.answerIsStale(socketId)) {
+          return;
+        }
         await this.signaling.answerSdp(localSdpAnswer.sdp, PEER_CONNECTION_TYPE_PUBLISH);
 
         this.publishingPeerConnectionSdpRevision = offer.sdpRevision;
@@ -1268,7 +1272,21 @@ export class BandwidthRtc {
     }
   }
 
-  private async handleSubscribeSdpOffer(subscribeSdpOffer: SubscribeSdpOffer): Promise<void> {
+  /**
+   * The socket a gateway offer came on is gone: the connection was lost (or the application
+   * disconnected) while the SDK applied the offer. Its answer is dropped, like an offer found stale
+   * at the gate: the gateway on a recovery's socket takes nothing but the recovery's own requests
+   * before its recoverSession answer, and the rebuild answers the offers that socket brings.
+   */
+  private answerIsStale(socketId: number): boolean {
+    if (this.signaling.socketId === socketId) {
+      return false;
+    }
+    logger.info("SDP answer dropped: the socket its offer came on is no longer the session's");
+    return true;
+  }
+
+  private async handleSubscribeSdpOffer(subscribeSdpOffer: SubscribeSdpOffer, socketId: number): Promise<void> {
     try {
       await this.subscribeMutex.runExclusive(async () => {
         logger.info("Received SDP offer", subscribeSdpOffer);
@@ -1303,6 +1321,9 @@ export class BandwidthRtc {
         }
 
         await this.subscribingPeerConnection!.setLocalDescription(localSdpAnswer);
+        if (this.answerIsStale(socketId)) {
+          return;
+        }
         await this.signaling.answerSdp(localSdpAnswer.sdp, PEER_CONNECTION_TYPE_SUBSCRIBE);
 
         // A re-offer, including a gateway ICE restart, normally keeps each receiver's track. If it
@@ -1732,7 +1753,9 @@ export class BandwidthRtc {
       // One renegotiation covers every re-attached stream. Skip it entirely if nothing
       // was actually attached - there is nothing to renegotiate.
       if (attachedCount > 0) {
-        await this.offerPublishSdp();
+        // Sent only on this build's socket: a loss during the waits above has made it some later
+        // attempt's, which takes nothing but that attempt's own requests
+        await this.offerPublishSdp(false, socketId !== undefined ? () => this.assertSocketCurrent(socketId) : undefined);
       }
 
       if (reacquireErrors.length > 0) {
