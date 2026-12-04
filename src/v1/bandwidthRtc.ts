@@ -65,10 +65,10 @@ const PUBLISH_FAILED_DISCONNECTED_MESSAGE = "Publish failed: disconnect() was ca
 
 /**
  * What happened to the session while a publish() was in progress, as disconnect() and the session's
- * end record it. kept: its offer was sent and its answer lost with a loss, so it waits for the recovery
+ * end record it, whichever came first (endedWith: the terminal error of a session that ended for good). kept: its offer was sent and its answer lost with a loss, so it waits for the recovery
  * and settles on those terms instead.
  */
-type PublishInProgress = { disconnected?: boolean; kept?: boolean; awaitingAnswer?: boolean };
+type PublishInProgress = { disconnected?: boolean; endedWith?: Error; kept?: boolean; awaitingAnswer?: boolean };
 
 /**
  * The error an application action gets while the SDK is recovering the session: it fails at once and
@@ -448,6 +448,11 @@ export class BandwidthRtc {
       if (progress.disconnected && !progress.kept && !progress.awaitingAnswer) {
         throw new BandwidthRtcError(PUBLISH_FAILED_DISCONNECTED_MESSAGE);
       }
+      // The session ended for good while this publish() was in progress, at whatever step: it fails with
+      // that terminal error, as one kept across a loss does when the recovery ends.
+      if (progress.endedWith && !progress.kept) {
+        throw progress.endedWith;
+      }
       throw err;
     } finally {
       this.publishesInProgress.delete(progress);
@@ -578,7 +583,12 @@ export class BandwidthRtc {
         }
       });
     } catch (err) {
-      if (notSent) {
+      if (notSent || progress.endedWith) {
+        // The session ended for good with the offer sent: the stream is not published in any session
+        if (!notSent && this.publishedStreams.get(mediaStream.id)?.mediaStream === mediaStream) {
+          this.publishedStreams.delete(mediaStream.id);
+          this.localDtmfSenders.delete(mediaStream.id);
+        }
         audioLevelDetector?.stop();
         // Media the SDK captured for this publish has no other owner: the application never got it
         if (constraints) {
@@ -1008,7 +1018,11 @@ export class BandwidthRtc {
   disconnect() {
     logger.info("Disconnecting");
     this.disconnects++;
-    this.publishesInProgress.forEach((progress) => (progress.disconnected = true));
+    this.publishesInProgress.forEach((progress) => {
+      if (!progress.endedWith) {
+        progress.disconnected = true;
+      }
+    });
     this.settlePublishesAwaitingRecovery(new BandwidthRtcError(`Cannot call "offerSdp": not connected`));
     this.endCallStatsTraces("disconnect");
     this.stopHeartbeatWatchdogs();
@@ -1207,6 +1221,11 @@ export class BandwidthRtc {
   private handleSessionEnded(error: Error) {
     this.endInCallStatsTrace("session ended");
     this.settlePublishesAwaitingRecovery(error);
+    this.publishesInProgress.forEach((progress) => {
+      if (!progress.disconnected) {
+        progress.endedWith = error;
+      }
+    });
     this.stopHeartbeatWatchdogs();
     this.closePeer(this.publishingPeerConnection);
     this.closePeer(this.subscribingPeerConnection);

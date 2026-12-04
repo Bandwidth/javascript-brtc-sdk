@@ -2864,6 +2864,56 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).publishedStreams.size).toBe(0);
     });
 
+    describe("R-135 (d) a final close (4409) while publish() is in progress, the session ends for good: publish() fails with that terminal error, leaving nothing published or captured", () => {
+      const expectTerminalAndReleased = (outcome: any, mic: any) => {
+        expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+        expect(outcome.error.terminal).toBe(true);
+        expect(outcome.error.code).toBe(BandwidthRtcErrorCode.CONNECTION_CLOSED);
+        expect(onError.mock.calls.map(([error]: any[]) => error)).toContain(outcome.error);
+        expect(mic.stop).toHaveBeenCalled();
+        expect((brtc as any).publishedStreams.size).toBe(0);
+      };
+
+      test("R-135 (d) its offer was sent and waits for the answer", async () => {
+        const mic = capturedStream();
+        mockGateway.unanswered.add("offerSdp");
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        expect(offersOn(lastClient())).toHaveLength(1);
+
+        lastClient().drop(4409);
+        await flush();
+        expectTerminalAndReleased(await publishing, mic);
+      });
+
+      test("R-135 (d) it applies its answer", async () => {
+        const mic = capturedStream();
+        const pc = currentPeers()[0];
+        const original = pc.setRemoteDescription.bind(pc);
+        pc.setRemoteDescription = (d: any) => (d?.sdp === "v=0 answer" ? new Promise(() => {}) : original(d));
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        expect(offersOn(lastClient())).toHaveLength(1);
+
+        lastClient().drop(4409);
+        await flush();
+        expectTerminalAndReleased(await publishing, mic);
+      });
+
+      test("R-135 (d) it waits for the microphone", async () => {
+        const mic = localTrack("mic-captured");
+        let grant!: () => void;
+        getUserMedia.mockReturnValue(new Promise((resolve) => (grant = () => resolve(new FakeMediaStream("captured", [mic])))));
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+
+        lastClient().drop(4409);
+        await flush();
+        grant();
+        expectTerminalAndReleased(await publishing, mic);
+      });
+    });
+
     test("R-135 (e) disconnect() while it is pending: publish() fails with the not-connected error and its media is released", async () => {
       const mic = capturedStream();
       const { publishing } = await publishWrittenThenLost({ audio: true });
