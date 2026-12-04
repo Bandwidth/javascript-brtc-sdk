@@ -270,7 +270,12 @@ export class BandwidthRtc {
     });
     this.signaling.on("recovered", (result: RecoverSessionResult) => this.init(result, true, true));
     this.signaling.on("sessionEnded", (error: Error) => this.handleSessionEnded(error));
-    this.signaling.setRecoverSessionParams(() => this.recoverSessionParams());
+    // Called as each recovery attempt starts. A call stream first offered during an earlier, failed
+    // attempt is forgotten first, so the list presents only the streams the application holds.
+    this.signaling.setRecoverSessionParams(() => {
+      this.dropUnannouncedStreams();
+      return this.recoverSessionParams();
+    });
 
     this.setMicEnabled = this.setMicEnabled.bind(this);
     this.setCameraEnabled = this.setCameraEnabled.bind(this);
@@ -1087,10 +1092,17 @@ export class BandwidthRtc {
   }
 
   /**
-   * Whether the connection a request was written on was lost, and the session is being recovered. A
-   * loss changes the socket and puts the signaling in its recovering state before it fails the old
-   * socket's requests, so this holds when such a request's failure is seen. disconnect(), or a close
-   * that ends the session, fails them too but leaves no recovery, so it does not.
+   * Whether the connection a request was written on was lost, and the session is being recovered.
+   * disconnect(), or a close that ends the session, fails such a request too but leaves no recovery,
+   * so for them this is false.
+   *
+   * Why this is right when the request's failure is seen: a loss (Signaling.connectionLost) first
+   * drops the socket, which rejects every request still waiting on it, and only then sets the
+   * recovering state. Both happen in one synchronous turn, and a rejection reaches its awaiting code
+   * only as a microtask after that turn, so by then the state is already recovering. This depends on
+   * closeSocket() and the state change staying in one synchronous turn: if either became
+   * asynchronous, a publish() whose answer was lost with the connection would fail instead of being
+   * kept for the recovery.
    */
   private lostToRecovery(socketId: number): boolean {
     return this.signaling.isRecovering && this.signaling.socketId !== socketId;
@@ -1189,10 +1201,10 @@ export class BandwidthRtc {
     }
   }
 
-  // What recoverSession tells the gateway this device was publishing and receiving. Built as each
-  // attempt starts, so it lists exactly the call streams the application holds.
+  // What recoverSession tells the gateway this device was publishing and receiving. Read as each
+  // attempt starts, after dropUnannouncedStreams(), so it lists exactly the call streams the
+  // application holds.
   private recoverSessionParams(): RecoverSessionParams {
-    this.dropUnannouncedStreams();
     return {
       publishStreamIds: [...this.publishedStreams.keys()],
       subscribeStreams: this.remoteStreams.subscribeStreams(),

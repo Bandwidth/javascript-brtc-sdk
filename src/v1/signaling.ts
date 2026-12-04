@@ -93,11 +93,9 @@ class Signaling extends EventEmitter {
   // This instance's device id, sent on every connect: the first, every recovery attempt and every
   // later connect(). It is never replaced.
   private readonly uniqueDeviceId: string = uuid();
-  private isReady: boolean = false;
   // The application has been told this session is ready. It is told once per session: a gateway
   // that sends ready again (a repeat, or a replay after a recovery) changes nothing.
   private readyReported: boolean = false;
-  private readyMetadata: ReadyMetadata | null = null;
   private diagnosticsBatcher?: DiagnosticsBatcher;
   private rtcOptions?: RtcOptions;
   private authParams?: RtcAuthParams;
@@ -140,7 +138,6 @@ class Signaling extends EventEmitter {
   }
 
   connect(authParams: RtcAuthParams, options?: RtcOptions) {
-    let rpc_id = 1;
     // Until the session is established, rpc-websockets auto-reconnects with a brand new
     // underlying WebSocket (same JsonRpcClient instance), so "open" fires again on every
     // reconnect. Scoped to this connect() call so a fresh top-level connect() always starts as false.
@@ -342,7 +339,6 @@ class Signaling extends EventEmitter {
             }),
           );
         }
-        this.isReady = false;
       });
     });
   }
@@ -444,8 +440,6 @@ class Signaling extends EventEmitter {
 
   private handleReady(readyMetadata: ReadyMetadata) {
     logger.debug("Websocket ready", readyMetadata);
-    this.isReady = true;
-    this.readyMetadata = readyMetadata;
     if (this.readyReported) {
       logger.debug("Gateway ready again on the same session; not reported again");
       return;
@@ -508,6 +502,10 @@ class Signaling extends EventEmitter {
    *   ended before the attempt's socket opened.
    */
   private connectionLost(reason: string, giveUp: boolean = false) {
+    // closeSocket() rejects the requests still waiting on the lost socket, and the state is set to
+    // recovering below. Keep the two in one synchronous turn: the owner tells a loss from the
+    // application's disconnect() by the state it reads when such a rejection reaches it (see
+    // BandwidthRtc.lostToRecovery), and rejections arrive only after this turn.
     this.closeSocket();
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
@@ -775,7 +773,6 @@ class Signaling extends EventEmitter {
     this.ws = null;
     this.socketGeneration++;
     this.socketAwaitingRecovery = null;
-    this.isReady = false;
   }
 
   private _disconnect(notifyLeave: boolean) {
@@ -811,7 +808,6 @@ class Signaling extends EventEmitter {
     this.clearSetupRetryTimer();
     this.state = "idle";
     this.leaveRequested = false;
-    this.isReady = false;
     // How a connect() whose socket closed before its first ready settles is unchanged here
     this.connectWaiter = undefined;
     this.settleSessionWaiters(new BandwidthRtcError("Disconnected before the session was re-established"));
@@ -893,8 +889,6 @@ class Signaling extends EventEmitter {
     return this.ws.call(method, params);
   }
 
-  // rpc-websockets clears its ready flag synchronously when the socket closes, but only
-  // emits "close" on the next tick, so anything sent from the close handler would fail.
   private clearSetupRetryTimer() {
     if (this.setupRetryTimer) {
       clearTimeout(this.setupRetryTimer);
@@ -902,6 +896,8 @@ class Signaling extends EventEmitter {
     }
   }
 
+  // rpc-websockets clears its ready flag synchronously when the socket closes, but only
+  // emits "close" on the next tick, so anything sent from the close handler would fail.
   private get socketOpen(): boolean {
     return Boolean((this.ws as any)?.ready);
   }
