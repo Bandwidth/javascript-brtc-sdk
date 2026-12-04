@@ -2096,6 +2096,74 @@ describe("bandwidthRtcV1 session recovery", () => {
         expect(lastClient().calls[0].params.publishStreamIds).toEqual([]);
       });
 
+      test("R-117 (d) (f) publish() whose microphone is granted after recovered: true, while the rebuild has no publishing connection yet: fails with the recovering error, never 'call connect() first', and is not sent later", async () => {
+        const { mic, grant } = pendingMicrophone();
+        const publishing = settled(brtc.publish({ audio: true }));
+        await flush();
+        // The rebuild stops after taking the old publishing connection down: the new one's offer is
+        // still being applied when the microphone answers
+        let publishOfferApplied!: () => void;
+        const realSetRemote = FakePeerConnection.prototype.setRemoteDescription;
+        const setRemote = jest.spyOn(FakePeerConnection.prototype, "setRemoteDescription").mockImplementation(function (this: any, description: any) {
+          if (description.sdp === "v=0 publish-offer") {
+            return new Promise<void>((resolve) => (publishOfferApplied = resolve));
+          }
+          return realSetRemote.call(this, description);
+        });
+        await loseAndRecover();
+        expect((brtc as any).signaling.isRebuilding).toBe(true);
+        expect((brtc as any).publishingPeerConnection).toBeUndefined();
+        const attempt = lastClient();
+
+        grant();
+        expectRecovering(await publishing);
+        expect(mic.stop).toHaveBeenCalled();
+
+        setRemote.mockRestore();
+        publishOfferApplied();
+        await flush();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        expect(offersOn(attempt)).toEqual([]);
+        expect(currentPeers()[0].transceivers).toEqual([]);
+      });
+
+      test("R-117 (d) the other actions in the same window (recovered: true, no publishing connection yet): the call actions fail with the recovering error, unpublish() releases locally, DTMF plays nothing, getCallStats() answers", async () => {
+        const local = await publishLocal("local-1");
+        let publishOfferApplied!: () => void;
+        const realSetRemote = FakePeerConnection.prototype.setRemoteDescription;
+        const setRemote = jest.spyOn(FakePeerConnection.prototype, "setRemoteDescription").mockImplementation(function (this: any, description: any) {
+          if (description.sdp === "v=0 publish-offer") {
+            return new Promise<void>((resolve) => (publishOfferApplied = resolve));
+          }
+          return realSetRemote.call(this, description);
+        });
+        await loseAndRecover();
+        expect((brtc as any).publishingPeerConnection).toBeUndefined();
+        const attempt = lastClient();
+
+        (
+          await Promise.all([
+            settled(brtc.hangupConnection("call-1", EndpointType.CALL_ID)),
+            settled(brtc.acceptStream()),
+            settled(brtc.declineStream()),
+            settled(brtc.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER)),
+            settled(brtc.publish(new FakeMediaStream("local-2", [localTrack("mic-local-2")]) as any)),
+          ])
+        ).forEach(expectRecovering);
+        expect(brtc.sendDtmf("5")).toBeUndefined();
+        await expect(brtc.unpublish("local-1")).resolves.toBeUndefined();
+        expect(local.getTracks()[0].stop).toHaveBeenCalled();
+        // The fake connections have no getStats of their own
+        peerConnections.forEach((pc) => (pc.getStats = async () => new Map()));
+        await expect(brtc.getCallStats()).resolves.toBeDefined();
+
+        setRemote.mockRestore();
+        publishOfferApplied();
+        await flush();
+        expect(recovered).toHaveBeenCalledTimes(1);
+        expect(methods(attempt).filter((m: string) => !["recoverSession", "answerSdp"].includes(m))).toEqual([]);
+      });
+
       test("R-117 (f) publish() waiting for the publish lock at the loss: fails with the recovering error, not presented or republished; the publish whose offer was written keeps today's behaviour", async () => {
         // local-1's offer is written on the session's socket and its reply is lost with that socket
         mockGateway.unanswered.add("offerSdp");

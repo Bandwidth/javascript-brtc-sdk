@@ -430,6 +430,18 @@ export class BandwidthRtc {
       mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
     }
 
+    // The connection may have been lost while the microphone was asked for. A session that is being
+    // recovered can have no publishing connection at all (the rebuild replaces it), which is not the
+    // application's mistake: the publish fails as during the rest of the recovery, and is not sent later.
+    const lostMeanwhile = this.connectionLostSince(socketId, "offerSdp");
+    if (lostMeanwhile) {
+      // Media the SDK captured for this publish has no other owner: the application never got it
+      if (constraints) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+      }
+      throw lostMeanwhile;
+    }
+
     // Create the publishing RTCPeerConnection if this is the first time publishing
     if (!this.publishingPeerConnection) {
       // Throw error
