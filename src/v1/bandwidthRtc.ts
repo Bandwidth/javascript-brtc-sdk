@@ -60,6 +60,16 @@ const TRACK_STATE_ENDED = "ended";
 /** The message of the error an application action gets while the SDK is recovering the session. */
 const RECOVERING_MESSAGE = "Not connected: recovering";
 
+/** The message of the error a publish() still in progress gets when the application calls disconnect(). */
+const PUBLISH_FAILED_DISCONNECTED_MESSAGE = "Publish failed: disconnect() was called while publishing";
+
+/**
+ * What happened to the session while a publish() was in progress, as disconnect() and the session's
+ * end record it. kept: its offer was sent and its answer lost with a loss, so it waits for the recovery
+ * and settles on those terms instead.
+ */
+type PublishInProgress = { disconnected?: boolean; kept?: boolean };
+
 /**
  * The error an application action gets while the SDK is recovering the session: it fails at once and
  * is never sent. Not terminal: the session may come back, and the application calls again then.
@@ -220,6 +230,8 @@ export class BandwidthRtc {
   // publish() calls whose offer was written and whose answer was lost with the connection, waiting for
   // the recovery to re-publish their stream (awaitRecoveryForPublish)
   private publishesAwaitingRecovery: { streamId: string; resolve: () => void; reject: (error: Error) => void }[] = [];
+  // Every publish() from its call until it settles
+  private publishesInProgress = new Set<PublishInProgress>();
 
   // Call streams the application holds that ended while the session was being recovered; their
   // onStreamUnavailable comes with the recovery's outcome (the completion batch or the terminal end)
@@ -425,6 +437,29 @@ export class BandwidthRtc {
     alias?: string,
     codecPreferences?: CodecPreferences,
   ): Promise<RtcStream> {
+    const progress: PublishInProgress = {};
+    this.publishesInProgress.add(progress);
+    try {
+      return await this.publishStream(progress, input, audioLevelChangeHandler, alias, codecPreferences);
+    } catch (err) {
+      // The application's own disconnect() while this publish() was in progress, at whatever step it
+      // was: it fails saying so. A publish() kept across a loss settles on its own terms.
+      if (progress.disconnected && !progress.kept) {
+        throw new BandwidthRtcError(PUBLISH_FAILED_DISCONNECTED_MESSAGE);
+      }
+      throw err;
+    } finally {
+      this.publishesInProgress.delete(progress);
+    }
+  }
+
+  private async publishStream(
+    progress: PublishInProgress,
+    input?: MediaStreamConstraints | MediaStream,
+    audioLevelChangeHandler?: AudioLevelChangeHandler,
+    alias?: string,
+    codecPreferences?: CodecPreferences,
+  ): Promise<RtcStream> {
     if (this.signaling.isRecovering) {
       throw recoveringError();
     }
@@ -528,6 +563,7 @@ export class BandwidthRtc {
             // The offer went out and the connection was lost before its answer: the stream is kept.
             // The lock is released here, so the recovery can re-publish it.
             keptForRecovery = true;
+            progress.kept = true;
             return undefined;
           }
           throw err;
@@ -964,6 +1000,7 @@ export class BandwidthRtc {
   disconnect() {
     logger.info("Disconnecting");
     this.disconnects++;
+    this.publishesInProgress.forEach((progress) => (progress.disconnected = true));
     this.settlePublishesAwaitingRecovery(new BandwidthRtcError(`Cannot call "offerSdp": not connected`));
     this.endCallStatsTraces("disconnect");
     this.stopHeartbeatWatchdogs();
