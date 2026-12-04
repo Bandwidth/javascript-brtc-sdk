@@ -79,8 +79,11 @@ class BandwidthRtc {
    * then settles with that recovery. A `publish()` still in progress inside the SDK when the
    * connection is lost (waiting for media, the publish lock or its offer) is never sent on a later
    * connection: it fails with `Not connected: recovering`, or with a not-connected error if the
-   * session is already back or over. An `unpublish()` always succeeds locally; one in progress at the
-   * loss resolves with its local release, and its request is never sent.
+   * session is already back or over. A `publish()` whose offer had already gone out when the
+   * connection was lost is kept: it completes once the recovery has republished its stream, or fails
+   * with the terminal error, or with a not-connected error on `disconnect()`. An `unpublish()` always
+   * succeeds locally; one in progress at the loss resolves with its local release, and its request is
+   * never sent.
    * @param authParams connection credentials
    * @param options additional connection options; usually unnecessary
    */

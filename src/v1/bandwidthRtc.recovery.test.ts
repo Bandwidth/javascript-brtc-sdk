@@ -2180,7 +2180,7 @@ describe("bandwidthRtcV1 session recovery", () => {
         expect(methods(attempt).filter((m: string) => !["recoverSession", "answerSdp"].includes(m))).toEqual([]);
       });
 
-      test("R-117 (f) publish() waiting for the publish lock at the loss: fails with the recovering error, not presented or republished; the publish whose offer was written keeps today's behaviour", async () => {
+      test("R-117 (f) R-135 publish() waiting for the publish lock at the loss: fails with the recovering error, not presented or republished; the publish whose offer was written is kept and completes once republished", async () => {
         // local-1's offer is written on the session's socket and its reply is lost with that socket
         mockGateway.unanswered.add("offerSdp");
         const first = settled(publishLocal("local-1"));
@@ -2191,7 +2191,6 @@ describe("bandwidthRtcV1 session recovery", () => {
         lastClient().drop(1006);
         const attempt = lastClient();
 
-        expect((await first).error).toBeDefined();
         expectRecovering(await second);
         expect(offersOn(attempt)).toEqual([]);
         attempt.open();
@@ -2200,6 +2199,7 @@ describe("bandwidthRtcV1 session recovery", () => {
         expect(recovered).toHaveBeenCalledTimes(1);
         expect(attempt.calls[0].params.publishStreamIds).toEqual(["local-1"]);
         expect(currentPeers()[0].transceivers.map((t: any) => t.streams[0].id)).toEqual(["local-1"]);
+        expect((await first).value?.id).toBe("local-1");
       });
 
       test("R-117 (f) publish() of the app's stream waiting for its offer to be created at the loss: fails with the recovering error, no offer on the attempt's socket, the app's tracks not stopped, nothing republished", async () => {
@@ -2652,7 +2652,7 @@ describe("bandwidthRtcV1 session recovery", () => {
     });
   });
 
-  describe("R-119 a peer connection the SDK closes while an offer is being applied on it leaves no lock held", () => {
+  describe("R-134 a peer connection the SDK closes while an offer is being applied on it leaves no lock held", () => {
     // Browsers never settle setRemoteDescription, createAnswer, setLocalDescription or createOffer
     // (Firefox: getStats too) that are in flight when the connection is closed. This makes one such
     // step on a fake connection stay pending for good, whatever happens to the connection.
@@ -2663,7 +2663,7 @@ describe("bandwidthRtcV1 session recovery", () => {
     const offersOn = (client: any) => client.calls.filter((call: any) => call.method === "offerSdp");
     const answersOn = (client: any) => client.calls.filter((call: any) => call.method === "answerSdp");
 
-    test("R-119 disconnect() while a subscribe re-offer is being applied, then connect() on the same instance: the new session's offer is applied and answered, and its call announced", async () => {
+    test("R-134 disconnect() while a subscribe re-offer is being applied, then connect() on the same instance: the new session's offer is applied and answered, and its call announced", async () => {
       hangOn(currentPeers()[1], "setRemoteDescription", "v=0 subscribe-reoffer");
       lastClient().emit("sdpOffer", { sdpOffer: "v=0 subscribe-reoffer", sdpRevision: ++revision });
       await flush();
@@ -2683,7 +2683,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-119 disconnect() while publish() is creating its offer, then connect(): that publish settles with the not-connected error, and the next publish goes through", async () => {
+    test("R-134 disconnect() while publish() is creating its offer, then connect(): that publish settles with the not-connected error, and the next publish goes through", async () => {
       hangOn(currentPeers()[0], "createOffer");
       let settledYet = false;
       const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
@@ -2701,7 +2701,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(offersOn(lastClient())).toHaveLength(1);
     });
 
-    test("R-119 disconnect() while the answer to a subscribe re-offer waits for its reply, and the socket's close event never comes: connect() on the same instance, and the new session's offer is applied and answered, and its call announced", async () => {
+    test("R-134 disconnect() while the answer to a subscribe re-offer waits for its reply, and the socket's close event never comes: connect() on the same instance, and the new session's offer is applied and answered, and its call announced", async () => {
       mockGateway.unanswered.add("answerSdp:subscribe");
       mockGateway.closeEventLost = true;
       const old = lastClient();
@@ -2725,7 +2725,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-119 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error, and the next session's publish goes through", async () => {
+    test("R-134 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error, and the next session's publish goes through", async () => {
       mockGateway.unanswered.add("offerSdp");
       mockGateway.closeEventLost = true;
       let settledYet = false;
@@ -2745,7 +2745,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(offersOn(lastClient())).toHaveLength(1);
     });
 
-    test("R-119 a recovery while a gateway publish re-offer is being applied on the old publishing connection: the rebuild closes that connection, its republish is not held at the publish lock, and the recovery completes", async () => {
+    test("R-134 a recovery while a gateway publish re-offer is being applied on the old publishing connection: the rebuild closes that connection, its republish is not held at the publish lock, and the recovery completes", async () => {
       await publishLocal("local-1");
       hangOn(currentPeers()[0], "setRemoteDescription", "v=0 publish-reoffer");
       lastClient().emit("sdpOffer", { peerType: "publish", sdpOffer: "v=0 publish-reoffer", sdpRevision: 1 });
@@ -2757,6 +2757,172 @@ describe("bandwidthRtcV1 session recovery", () => {
       // The rebuild's republish of local-1
       expect(offersOn(lastClient())).toHaveLength(1);
       expect((brtc as any).offersInProgress).toBe(0);
+    });
+  });
+
+  describe("R-135 a publish() whose offer was written and whose answer was lost with the connection is kept, republished, and completes with the recovery", () => {
+    const offersOn = (client: any) => client.calls.filter((call: any) => call.method === "offerSdp");
+    // publish() of input writes its offer on the session's socket; the answer never comes, and the
+    // connection is then lost. Returns the publish's outcome and whether it has settled yet.
+    async function publishWrittenThenLost(input: any) {
+      mockGateway.unanswered.add("offerSdp");
+      const state = { settled: 0 };
+      const publishing = settled(brtc.publish(input)).finally(() => state.settled++);
+      await flush();
+      const old = lastClient();
+      expect(offersOn(old)).toHaveLength(1);
+      mockGateway.unanswered.clear();
+      old.drop(1006);
+      await flush();
+      return { publishing, state };
+    }
+    const appStream = (id: string) => new FakeMediaStream(id, [localTrack(`mic-${id}`)]);
+    const capturedStream = () => {
+      const mic = localTrack("mic-captured");
+      getUserMedia.mockResolvedValue(new FakeMediaStream("captured", [mic]));
+      return mic;
+    };
+
+    test("R-135 (a) at the loss publish() does not fail: it stays pending while the recovery runs", async () => {
+      const { state } = await publishWrittenThenLost(appStream("local-1"));
+      expect(state.settled).toBe(0);
+
+      mockGateway.held.add("recoverSession");
+      lastClient().open();
+      await flush();
+      expect(state.settled).toBe(0);
+    });
+
+    test("R-135 (b) its stream is kept, presented in recoverSession and republished once by the recovery, with no second stream", async () => {
+      await publishWrittenThenLost(appStream("local-1"));
+      const attempt = lastClient();
+      attempt.open();
+      await flush();
+
+      expect(attempt.calls[0].params.publishStreamIds).toEqual(["local-1"]);
+      expect(offersOn(attempt)).toHaveLength(1);
+      expect(currentPeers()[0].transceivers.map((t: any) => t.streams[0].id)).toEqual(["local-1"]);
+      expect([...(brtc as any).publishedStreams.keys()]).toEqual(["local-1"]);
+    });
+
+    test("R-135 (c) once the recovery has republished it, publish() completes with that same stream; no unavailable notice; the session callbacks as today", async () => {
+      const reconnecting = jest.fn();
+      const reconnected = jest.fn();
+      brtc.onReconnecting(reconnecting);
+      brtc.onReconnected(reconnected);
+      const local = appStream("local-1");
+      const { publishing, state } = await publishWrittenThenLost(local);
+      lastClient().open();
+      await flush();
+
+      const outcome = await publishing;
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.value.mediaStream).toBe(local);
+      expect(state.settled).toBe(1);
+      expect(unavailable).not.toHaveBeenCalled();
+      expect([reconnecting.mock.calls.length, reconnected.mock.calls.length]).toEqual([1, 1]);
+    });
+
+    test("R-135 (d) if the recovery ends for good, publish() fails with the terminal error and the media the SDK captured for it is released", async () => {
+      const mic = capturedStream();
+      const { publishing } = await publishWrittenThenLost({ audio: true });
+      await failEveryAttempt();
+
+      const outcome = await publishing;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.code).toBe(BandwidthRtcErrorCode.CONNECTION_LOST);
+      expect(outcome.error.terminal).toBe(true);
+      expect(mic.stop).toHaveBeenCalled();
+      expect((brtc as any).publishedStreams.size).toBe(0);
+    });
+
+    test("R-135 (e) disconnect() while it is pending: publish() fails with the not-connected error and its media is released", async () => {
+      const mic = capturedStream();
+      const { publishing } = await publishWrittenThenLost({ audio: true });
+      brtc.disconnect();
+
+      const outcome = await publishing;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
+      expect(mic.stop).toHaveBeenCalled();
+      expect((brtc as any).publishedStreams.size).toBe(0);
+    });
+
+    test("R-135 (f) a second loss during the recovery: publish() stays pending across it and completes once, when the recovery completes", async () => {
+      const local = appStream("local-1");
+      mockGateway.peerState = "connecting";
+      const { publishing, state } = await publishWrittenThenLost(local);
+      lastClient().open();
+      await flush();
+      // The rebuilt publish peer connects, so the rebuild re-publishes; the subscribing one does not,
+      // so the recovery is not complete when the second loss comes
+      currentPeers()[0].connectionState = "connected";
+      await jest.advanceTimersByTimeAsync(100);
+      expect((brtc as any).signaling.isRebuilding).toBe(true);
+      expect(state.settled).toBe(0);
+
+      lastClient().drop(1006);
+      await jest.advanceTimersByTimeAsync(P);
+      expect(state.settled).toBe(0);
+      mockGateway.peerState = "connected";
+      const attempt = lastClient();
+      attempt.open();
+      await flush();
+
+      expect(attempt.calls[0].params.publishStreamIds).toEqual(["local-1"]);
+      const outcome = await publishing;
+      expect(outcome.value.mediaStream).toBe(local);
+      expect(state.settled).toBe(1);
+    });
+
+    test("R-135 (h) the recovery completes but the republish of that stream fails: publish() fails once with that republish error, and the stream is taken off the peer, not stopped", async () => {
+      const local = appStream("local-1");
+      const { publishing, state } = await publishWrittenThenLost(local);
+      mockGateway.failOfferSdp = true;
+      lastClient().open();
+      await flush();
+
+      expect(recovered).toHaveBeenCalledTimes(1);
+      const outcome = await publishing;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.code).toBe(BandwidthRtcErrorCode.REPUBLISH_FAILED);
+      expect(onError.mock.calls.map(([error]: any[]) => error)).toContain(outcome.error);
+      expect(state.settled).toBe(1);
+      expect(local.getTracks()[0].stop).not.toHaveBeenCalled();
+      expect((brtc as any).publishedStreams.size).toBe(0);
+    });
+
+    test("R-135 (i) the stream is unpublished while its publish() is pending: publish() fails with the not-connected error and the recovery does not offer it", async () => {
+      const { publishing } = await publishWrittenThenLost(appStream("local-1"));
+      await brtc.unpublish();
+      const outcome = await publishing;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
+
+      const attempt = lastClient();
+      attempt.open();
+      await flush();
+      expect(attempt.calls[0].params.publishStreamIds).toEqual([]);
+      expect(offersOn(attempt)).toEqual([]);
+    });
+
+    test("R-135 (i) by the app's own stream: unpublish(id) while its publish() is pending fails that publish() with the not-connected error", async () => {
+      const { publishing } = await publishWrittenThenLost(appStream("local-1"));
+      await brtc.unpublish("local-1");
+      expect((await publishing).error?.message).toBe('Cannot call "offerSdp": not connected');
+    });
+
+    test("R-135 (g) nothing else is kept: a hang-up waiting for its reply at the same loss fails and is never sent again", async () => {
+      mockGateway.unanswered.add("hangupConnection");
+      const hangup = settled(brtc.hangupConnection("call-1", EndpointType.CALL_ID));
+      const { publishing } = await publishWrittenThenLost(appStream("local-1"));
+      lastClient().open();
+      await flush();
+
+      expect((await hangup).error).toBeDefined();
+      expect((await publishing).value).toBeDefined();
+      const hangups = mockGateway.clients.flatMap((client) => methods(client)).filter((m: string) => m === "hangupConnection");
+      expect(hangups).toHaveLength(1);
     });
   });
 

@@ -222,6 +222,9 @@ export class BandwidthRtc {
   // or the application disconnects: the application never heard of that call. This orders callbacks only; nothing the
   // application asks for is kept.
   private heldAnnouncements: Map<string, RtcStream> = new Map();
+  // publish() calls whose offer was written and whose answer was lost with the connection, waiting for
+  // the recovery to re-publish their stream (awaitRecoveryForPublish)
+  private publishesAwaitingRecovery: { streamId: string; resolve: () => void; reject: (error: Error) => void }[] = [];
 
   // Call streams the application holds that ended while the session was being recovered; their
   // onStreamUnavailable comes with the recovery's outcome (the completion batch or the terminal end)
@@ -259,7 +262,7 @@ export class BandwidthRtc {
       this.callApp("onReconnecting", this.reconnectingHandler);
     });
     this.signaling.on("recovered", (result: RecoverSessionResult) => this.init(result, true, true));
-    this.signaling.on("sessionEnded", () => this.handleSessionEnded());
+    this.signaling.on("sessionEnded", (error: Error) => this.handleSessionEnded(error));
     this.signaling.setRecoverSessionParams(() => this.recoverSessionParams());
 
     this.setMicEnabled = this.setMicEnabled.bind(this);
@@ -280,8 +283,11 @@ export class BandwidthRtc {
    * then settles with that recovery. A `publish()` still in progress inside the SDK when the
    * connection is lost (waiting for media, the publish lock or its offer) is never sent on a later
    * connection: it fails with `Not connected: recovering`, or with a not-connected error if the
-   * session is already back or over. An `unpublish()` always succeeds locally; one in progress at the
-   * loss resolves with its local release, and its request is never sent.
+   * session is already back or over. A `publish()` whose offer had already gone out when the
+   * connection was lost is kept: it completes once the recovery has republished its stream, or fails
+   * with the terminal error, or with a not-connected error on `disconnect()`. An `unpublish()` always
+   * succeeds locally; one in progress at the loss resolves with its local release, and its request is
+   * never sent.
    * @param authParams connection credentials
    * @param options additional connection options; usually unnecessary
    */
@@ -488,10 +494,17 @@ export class BandwidthRtc {
       }
     };
 
+    // Set once the offer is handed to the socket: refuseIfLost has passed and the send follows it
+    // with no wait in between
+    let written = false;
+    // The offer was written and its answer was lost with the connection: the stream stays published
+    // and this publish() completes with the recovery (awaitRecoveryForPublish)
+    let keptForRecovery = false;
+
     // addStreamToPublishingPeerConnection, the publishedStreams entry, and the negotiation all
     // have to happen atomically: an unpublish() racing in between would otherwise remove a
     // transceiver mid-offer, or renegotiate before this stream's track is even attached.
-    let remoteSdpAnswer: SdpAnswer;
+    let remoteSdpAnswer: SdpAnswer | undefined;
     try {
       remoteSdpAnswer = await this.publishMutex.runExclusive(async () => {
         refuseIfLost();
@@ -507,12 +520,20 @@ export class BandwidthRtc {
           audioLevelDetector: audioLevelDetector,
         });
         try {
-          return await this.negotiatePublishSdp(false, refuseIfLost);
+          return await this.negotiatePublishSdp(false, () => {
+            refuseIfLost();
+            written = true;
+          });
         } catch (err) {
           if (notSent) {
             // Nothing of this publish reached the gateway: take the stream back, so no recovery
             // presents or re-publishes a stream whose publish() failed
             this.withdrawUnsentPublish(pc, added, mediaStream, previous, hadDtmfSender);
+          } else if (written && this.lostToRecovery(socketId)) {
+            // The offer went out and the connection was lost before its answer: the stream is kept.
+            // The lock is released here, so the recovery can re-publish it.
+            keptForRecovery = true;
+            return undefined;
           }
           throw err;
         }
@@ -526,6 +547,9 @@ export class BandwidthRtc {
         }
       }
       throw err;
+    }
+    if (keptForRecovery) {
+      await this.awaitRecoveryForPublish(mediaStream, constraints, audioLevelDetector);
     }
     // TODO:
     // const remoteStreamMetadata = remoteSdpAnswer.streamMetadata[mediaStream.id];
@@ -945,6 +969,7 @@ export class BandwidthRtc {
   disconnect() {
     logger.info("Disconnecting");
     this.disconnects++;
+    this.settlePublishesAwaitingRecovery(new BandwidthRtcError(`Cannot call "offerSdp": not connected`));
     this.endCallStatsTraces("disconnect");
     this.stopHeartbeatWatchdogs();
     this.cleanupPublishedStreams();
@@ -1008,6 +1033,78 @@ export class BandwidthRtc {
   }
 
   /**
+   * Whether the connection a request was written on was lost, and the session is being recovered. A
+   * loss changes the socket and puts the signaling in its recovering state before it fails the old
+   * socket's requests, so this holds when such a request's failure is seen. disconnect(), or a close
+   * that ends the session, fails them too but leaves no recovery, so it does not.
+   */
+  private lostToRecovery(socketId: number): boolean {
+    return this.signaling.isRecovering && this.signaling.socketId !== socketId;
+  }
+
+  /**
+   * The one request the SDK carries across a loss (the application's choice for publish()): a
+   * publish() whose offer was written and whose answer was lost with the connection. Its stream
+   * stayed published, so the recovery presents it and re-publishes it with the others, and this
+   * publish() completes when the recovery completes. It fails with the terminal error if the session
+   * ends for good, with the rebuild's error if re-publishing its stream failed, and with the
+   * not-connected error on disconnect() or if the stream is unpublished meanwhile. Its stream is then
+   * taken off the publishing connection and released; media the SDK captured for it is stopped, a
+   * stream the application passed in is not.
+   */
+  private awaitRecoveryForPublish(
+    mediaStream: MediaStream,
+    constraints: MediaStreamConstraints | undefined,
+    audioLevelDetector: AudioLevelDetector | undefined,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.publishesAwaitingRecovery.push({
+        streamId: mediaStream.id,
+        resolve,
+        reject: (error: Error) => {
+          const pc = this.publishingPeerConnection;
+          const tracks = mediaStream.getTracks();
+          for (const transceiver of pc?.getTransceivers() ?? []) {
+            if (transceiver.sender.track && tracks.includes(transceiver.sender.track)) {
+              try {
+                pc!.removeTrack(transceiver.sender);
+                transceiver.stop();
+              } catch (err) {
+                // A closed connection has nothing left to remove from
+                logger.debug("Could not remove a transceiver of a publish that failed", err);
+              }
+            }
+          }
+          if (this.publishedStreams.get(mediaStream.id)?.mediaStream === mediaStream) {
+            this.publishedStreams.delete(mediaStream.id);
+            this.localDtmfSenders.delete(mediaStream.id);
+          }
+          audioLevelDetector?.stop();
+          // Media the SDK captured for this publish has no other owner: the application never got it
+          if (constraints) {
+            mediaStream.getTracks().forEach((track) => track.stop());
+          }
+          reject(error);
+        },
+      });
+    });
+  }
+
+  // Settles the publish() calls waiting for the recovery (those of streamIds, or all): completed (no
+  // error) or failed with error
+  private settlePublishesAwaitingRecovery(error?: Error, streamIds?: Set<string>) {
+    const waiting = this.publishesAwaitingRecovery.filter((publish) => !streamIds || streamIds.has(publish.streamId));
+    this.publishesAwaitingRecovery = this.publishesAwaitingRecovery.filter((publish) => !waiting.includes(publish));
+    for (const publish of waiting) {
+      if (error) {
+        publish.reject(error);
+      } else {
+        publish.resolve();
+      }
+    }
+  }
+
+  /**
    * Takes back what a publish() whose offer was never sent added under the publish lock: the
    * transceivers it added to pc, its DTMF sender and its publishedStreams entry (or the entry it
    * replaced, for a stream published twice).
@@ -1067,8 +1164,9 @@ export class BandwidthRtc {
    * The session ended for good without the application asking (the recovery did not succeed, or the
    * gateway closed it). Close the peer connections and tell the application each call stream ended.
    */
-  private handleSessionEnded() {
+  private handleSessionEnded(error: Error) {
     this.endInCallStatsTrace("session ended");
+    this.settlePublishesAwaitingRecovery(error);
     this.stopHeartbeatWatchdogs();
     this.closePeer(this.publishingPeerConnection);
     this.closePeer(this.subscribingPeerConnection);
@@ -1448,6 +1546,9 @@ export class BandwidthRtc {
       return;
     }
     this.signaling.recoveryComplete();
+    // The rebuild has re-published every stream still published, those of publish() calls whose
+    // answer was lost with the connection included
+    this.settlePublishesAwaitingRecovery();
     // Only now does the application hear about its streams: those the gateway brought back were
     // rewired into the objects it holds, the others ended during the outage
     const { rewired, lost } = this.remoteStreams.completeRebuild();
@@ -1756,6 +1857,8 @@ export class BandwidthRtc {
       return;
     }
 
+    // Streams that were not re-published: a publish() waiting for the recovery fails with this error
+    const failedIds = new Set<string>();
     try {
       // The publishing peer connection built by init() moments ago is still negotiating ICE;
       // the gateway rejects an offer with "peer not ready for sdp offers" until its own side
@@ -1772,6 +1875,7 @@ export class BandwidthRtc {
       // other stream from being attached, nor skip the renegotiation entirely.
       const reacquireErrors: unknown[] = [];
       let attachedCount = 0;
+      const attachedIds: string[] = [];
       for (const publishedStream of [...this.publishedStreams.values()]) {
         // An unpublish() can race this loop: it may have already removed the stream (and
         // stopped its tracks) before we get to it, or while reacquireEndedTracks' getUserMedia
@@ -1789,9 +1893,11 @@ export class BandwidthRtc {
           }
           this.addStreamToPublishingPeerConnection(publishedStream.mediaStream, publishedStream.codecPreferences);
           attachedCount++;
+          attachedIds.push(publishedStream.mediaStream.id);
         } catch (err) {
           logger.error(`Failed to reacquire ended tracks for stream ${publishedStream.mediaStream.id}`, err);
           reacquireErrors.push(err);
+          failedIds.add(publishedStream.mediaStream.id);
         }
       }
 
@@ -1800,7 +1906,12 @@ export class BandwidthRtc {
       if (attachedCount > 0) {
         // Sent only on this build's socket: a loss during the waits above has made it some later
         // attempt's, which takes nothing but that attempt's own requests
-        await this.offerPublishSdp(false, socketId !== undefined ? () => this.assertSocketCurrent(socketId) : undefined);
+        try {
+          await this.offerPublishSdp(false, socketId !== undefined ? () => this.assertSocketCurrent(socketId) : undefined);
+        } catch (err) {
+          attachedIds.forEach((id) => failedIds.add(id));
+          throw err;
+        }
       }
 
       if (reacquireErrors.length > 0) {
@@ -1814,9 +1925,13 @@ export class BandwidthRtc {
       }
       logger.error("Failed to republish streams after reconnect", err);
       // The session stays up: this error is not terminal
-      this.handleError(
-        new BandwidthRtcError(`Failed to republish streams after reconnect: ${err}`, { code: BandwidthRtcErrorCode.REPUBLISH_FAILED, terminal: false }),
-      );
+      const error = new BandwidthRtcError(`Failed to republish streams after reconnect: ${err}`, {
+        code: BandwidthRtcErrorCode.REPUBLISH_FAILED,
+        terminal: false,
+      });
+      // Before anything was attached (the publish peer never connected) no stream was re-published
+      this.settlePublishesAwaitingRecovery(error, failedIds.size > 0 ? failedIds : undefined);
+      this.handleError(error);
     }
   }
 
@@ -2182,6 +2297,11 @@ export class BandwidthRtc {
     if (streams.length === 0) {
       streams = Array.from(this.publishedStreams.values());
     }
+    // A publish() waiting for the recovery to re-publish one of these streams will not see it done
+    this.settlePublishesAwaitingRecovery(
+      new BandwidthRtcError(`Cannot call "offerSdp": not connected`),
+      new Set(streams.map((stream) => stream.mediaStream.id)),
+    );
 
     for (const stream of streams) {
       stream.mediaStream.getTracks().forEach((track) => {
