@@ -2922,6 +2922,48 @@ describe("bandwidthRtcV1 session recovery", () => {
     });
   });
 
+  describe("R-136 (g) disconnect() while connect() waits for the gateway's ready: connect() rejects at once with the not-connected error", () => {
+    // A new connect() whose setup is answered, with no ready yet
+    async function connectAwaitingReady() {
+      brtc.disconnect();
+      const state = { outcome: undefined as { value?: any; error?: any } | undefined };
+      settled(brtc.connect({ endpointToken: "t" })).then((outcome) => (state.outcome = outcome));
+      lastClient().open();
+      await flush();
+      expect(methods(lastClient())).toContain("setMediaPreferences");
+      expect(state.outcome).toBeUndefined();
+      return state;
+    }
+
+    test("R-136 (g) the setup is answered and ready has not come: disconnect() rejects connect() with the not-connected error, and onError hears nothing", async () => {
+      const state = await connectAwaitingReady();
+      onError.mockClear();
+
+      brtc.disconnect();
+      await flush();
+
+      expect(state.outcome?.error).toBeInstanceOf(BandwidthRtcError);
+      expect(state.outcome?.error.message).toBe("Not connected: disconnected");
+      expect(onError).not.toHaveBeenCalled();
+      expect(onReady).not.toHaveBeenCalledTimes(2);
+    });
+
+    test("R-136 (g) R-71 the connection was lost before ready, so connect() waits on the recovery: disconnect() rejects it at once with the not-connected error", async () => {
+      const state = await connectAwaitingReady();
+      lastClient().drop(1006);
+      await flush();
+      expect((brtc as any).signaling.isRecovering).toBe(true);
+      onError.mockClear();
+
+      brtc.disconnect();
+      await flush();
+
+      expect(state.outcome?.error).toBeInstanceOf(BandwidthRtcError);
+      expect(state.outcome?.error.message).toBe("Not connected: disconnected");
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
+
   describe("errors", () => {
     test.each([
       ["R-05", 4401],

@@ -88,7 +88,7 @@ jest.mock("./rpcClient", () => {
 
 import Signaling, { DEFAULT_RECOVERY_ATTEMPT_INTERVAL_MS, DEFAULT_RECOVERY_WINDOW_MS } from "./signaling";
 import { RpcTimeoutError } from "./rpcClient";
-import { BandwidthRtcErrorCode, EndpointType } from "../types";
+import { BandwidthRtcError, BandwidthRtcErrorCode, EndpointType } from "../types";
 import logger from "../logging";
 
 const RECOVERED = { recovered: true, publishSdpOffer: { sdpOffer: "p" }, subscribeSdpOffer: { sdpOffer: "s" } };
@@ -759,14 +759,16 @@ describe("Signaling session recovery", () => {
         expectFailedOnce(outcome);
       });
 
-      test("R-14 disconnect() during the retries stops them; connect() stays unsettled and nothing is reported, as on main", async () => {
+      test("R-14 R-136 (g) disconnect() during the retries stops them; connect() rejects at once with the not-connected error, and nothing is reported", async () => {
         const outcome = await connectPending();
         await failRetriesFor(3 * P, outcome);
 
         signaling.disconnect();
+        await flush();
+        expect(outcome()?.error).toBeInstanceOf(BandwidthRtcError);
+        expect(outcome()?.error.message).toBe("Not connected: disconnected");
         await jest.advanceTimersByTimeAsync(2 * W);
 
-        expect(outcome()).toBeUndefined();
         expect(fatalErrors()).toHaveLength(0);
         expect(gateway.clients).toHaveLength(1);
         expect(gateway.clients[0].autoReconnect).toBe(false);

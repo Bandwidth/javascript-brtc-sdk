@@ -823,6 +823,14 @@ class Signaling extends EventEmitter {
 
   disconnect() {
     this.disconnectRequests++;
+    // A connect() still waiting, for the gateway's first ready or for a recovery to bring the session
+    // back, rejects now with the not-connected error: the application has ended that session. Not
+    // reported on onError, and the teardown below is unchanged.
+    const notConnected = new BandwidthRtcError("Not connected: disconnected");
+    const connectWaiter = this.connectWaiter;
+    this.connectWaiter = undefined;
+    connectWaiter?.reject(notConnected);
+    this.settleSessionWaiters(notConnected);
     if (this.state === "recovering") {
       // Delivered as a proper leave once the session is back, so the gateway ends it at once
       // instead of holding it for a recovery that will not come. The attempts go on quietly inside
