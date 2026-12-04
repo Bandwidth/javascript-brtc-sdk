@@ -261,6 +261,17 @@ export class BandwidthRtc {
 
   /**
    * Connect to the Bandwidth WebRTC platform
+   *
+   * Until the gateway has answered the session setup, a connection it closes with code 1001 (going
+   * away), or a first connection that never opens, is retried about once a second for up to
+   * `recoveryWindowMs` from the first failure; then the returned promise rejects once with a terminal
+   * `CONNECT_FAILED` (a retry already open when the window ends goes on). A connection closed with any
+   * other code before the setup is answered rejects it at once, the same way. After the setup answer a
+   * lost connection is recovered (see README, "Session recovery"); a call still waiting for `ready`
+   * then settles with that recovery. An action still in progress inside the SDK when the connection
+   * is lost (a `publish()` or `unpublish()` waiting for media, the publish connection or its offer) is
+   * never sent on a later connection: it fails with `Not connected: recovering`, or with a
+   * not-connected error if the session is already back or over.
    * @param authParams connection credentials
    * @param options additional connection options; usually unnecessary
    */
@@ -406,6 +417,8 @@ export class BandwidthRtc {
     if (this.signaling.isRecovering) {
       throw recoveringError();
     }
+    // The socket this publish starts on: its offer goes out on that socket or not at all
+    const socketId = this.signaling.socketId;
     // Cast or create a MediaStream from the input
     let mediaStream: MediaStream;
     // Only set when we acquired the stream ourselves; retained so ended tracks can be re-acquired.
@@ -442,20 +455,56 @@ export class BandwidthRtc {
       audioLevelDetector.on("audioLevelChange", audioLevelChangeHandler);
     }
 
+    // The connection may be lost while this publish waits for the microphone, the publish lock or its
+    // offer. Its offer is then not sent at all, now or later: see refuseIfLost().
+    let notSent = false;
+    const refuseIfLost = () => {
+      const lost = this.connectionLostSince(socketId, "offerSdp");
+      if (lost) {
+        notSent = true;
+        throw lost;
+      }
+    };
+
     // addStreamToPublishingPeerConnection, the publishedStreams entry, and the negotiation all
     // have to happen atomically: an unpublish() racing in between would otherwise remove a
     // transceiver mid-offer, or renegotiate before this stream's track is even attached.
-    const remoteSdpAnswer = await this.publishMutex.runExclusive(async () => {
-      this.addStreamToPublishingPeerConnection(mediaStream, codecPreferences);
-      this.publishedStreams.set(mediaStream.id, {
-        mediaStream: mediaStream,
-        metadata: publishMetadata,
-        codecPreferences: codecPreferences,
-        constraints: constraints,
-        audioLevelDetector: audioLevelDetector,
+    let remoteSdpAnswer: SdpAnswer;
+    try {
+      remoteSdpAnswer = await this.publishMutex.runExclusive(async () => {
+        refuseIfLost();
+        const pc = this.publishingPeerConnection!;
+        const previous = this.publishedStreams.get(mediaStream.id);
+        const hadDtmfSender = this.localDtmfSenders.has(mediaStream.id);
+        const added = this.addStreamToPublishingPeerConnection(mediaStream, codecPreferences);
+        this.publishedStreams.set(mediaStream.id, {
+          mediaStream: mediaStream,
+          metadata: publishMetadata,
+          codecPreferences: codecPreferences,
+          constraints: constraints,
+          audioLevelDetector: audioLevelDetector,
+        });
+        try {
+          return await this.negotiatePublishSdp(false, refuseIfLost);
+        } catch (err) {
+          if (notSent) {
+            // Nothing of this publish reached the gateway: take the stream back, so no recovery
+            // presents or re-publishes a stream whose publish() failed
+            this.withdrawUnsentPublish(pc, added, mediaStream, previous, hadDtmfSender);
+          }
+          throw err;
+        }
       });
-      return this.negotiatePublishSdp();
-    });
+    } catch (err) {
+      if (notSent) {
+        audioLevelDetector?.stop();
+        // Media the SDK captured for this publish has no other owner: the application never got it
+        if (constraints) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+        }
+      }
+      throw err;
+    }
     // TODO:
     // const remoteStreamMetadata = remoteSdpAnswer.streamMetadata[mediaStream.id];
 
@@ -510,6 +559,9 @@ export class BandwidthRtc {
       return;
     }
 
+    // The socket this unpublish starts on: its offer goes out on that socket or not at all
+    const socketId = this.signaling.socketId;
+
     // Stop local media first so unpublish takes effect even if renegotiation fails. The
     // mutex keeps transceiver removal out of an in-flight negotiation.
     await this.publishMutex.runExclusive(async () => {
@@ -521,8 +573,20 @@ export class BandwidthRtc {
       // mutex so a gateway-initiated ICE restart is not blocked; a renegotiation in between
       // already carries the removed transceivers, which makes ours a no-op.
       await this.waitForPublishConnected();
-      await this.offerPublishSdp();
+      await this.offerPublishSdp(false, () => {
+        const lost = this.connectionLostSince(socketId, "offerSdp");
+        if (lost) {
+          throw lost;
+        }
+      });
     } catch (err) {
+      // The connection was lost while this unpublish waited: it fails like an action made during the
+      // recovery, and is not sent later. The local release stands, and a recovery presents only the
+      // streams still published.
+      const lost = this.connectionLostSince(socketId, "offerSdp");
+      if (lost) {
+        throw lost;
+      }
       throw new BandwidthRtcError(`Stream(s) were unpublished locally, but renegotiation with the gateway failed: ${err}`);
     }
   }
@@ -901,6 +965,55 @@ export class BandwidthRtc {
     return run();
   }
 
+  /**
+   * publish() and unpublish() wait inside the SDK after their connected check (for the microphone,
+   * the publish lock, the publish peer, their offer), and the connection can be lost meanwhile. Their
+   * request goes out only on the socket they started on: a recovery's socket carries nothing but the
+   * recovery's own requests until it completes, and nothing is kept to send later. Returns the error
+   * such an action fails with when that socket is gone (the recovering error while the session is
+   * being recovered, the not-connected error otherwise), or undefined when it is still the session's.
+   */
+  private connectionLostSince(socketId: number, method: string): BandwidthRtcError | undefined {
+    if (this.signaling.isRecovering) {
+      return recoveringError();
+    }
+    if (this.signaling.socketId !== socketId) {
+      return new BandwidthRtcError(`Cannot call "${method}": not connected`);
+    }
+    return undefined;
+  }
+
+  /**
+   * Takes back what a publish() whose offer was never sent added under the publish lock: the
+   * transceivers it added to pc, its DTMF sender and its publishedStreams entry (or the entry it
+   * replaced, for a stream published twice).
+   */
+  private withdrawUnsentPublish(
+    pc: RTCPeerConnection,
+    added: RTCRtpTransceiver[],
+    mediaStream: MediaStream,
+    previous: PublishedStream | undefined,
+    hadDtmfSender: boolean,
+  ) {
+    for (const transceiver of added) {
+      try {
+        pc.removeTrack(transceiver.sender);
+        transceiver.stop();
+      } catch (err) {
+        // A closed connection has nothing left to remove from
+        logger.debug("Could not remove a transceiver of a publish that was not sent", err);
+      }
+    }
+    if (!hadDtmfSender) {
+      this.localDtmfSenders.delete(mediaStream.id);
+    }
+    if (previous) {
+      this.publishedStreams.set(mediaStream.id, previous);
+    } else {
+      this.publishedStreams.delete(mediaStream.id);
+    }
+  }
+
   // What recoverSession tells the gateway this device was publishing and receiving. Built as each
   // attempt starts, so it lists exactly the call streams the application holds.
   private recoverSessionParams(): RecoverSessionParams {
@@ -1031,19 +1144,21 @@ export class BandwidthRtc {
     }
   }
 
-  private async offerPublishSdp(restartIce: boolean = false): Promise<SdpAnswer> {
+  private async offerPublishSdp(restartIce: boolean = false, beforeSend?: () => void): Promise<SdpAnswer> {
     if (!this.publishingPeerConnection) {
       throw new BandwidthRtcError("No publishing RTCPeerConnection, cannot offer SDP");
     }
 
-    return this.publishMutex.runExclusive(() => this.negotiatePublishSdp(restartIce));
+    return this.publishMutex.runExclusive(() => this.negotiatePublishSdp(restartIce, beforeSend));
   }
 
   // Does the actual createOffer/setLocalDescription/setRemoteDescription dance. Callers are
   // responsible for holding publishMutex - this does not take it itself, so a caller that
   // needs to mutate transceivers (e.g. unpublish's cleanup) can do so under the same lock
   // as the negotiation, instead of racing it.
-  private async negotiatePublishSdp(restartIce: boolean = false): Promise<SdpAnswer> {
+  // beforeSend runs right before the offer is sent, with no wait in between; a throw stops the send.
+  // An application action uses it to send only on the socket it started on (connectionLostSince).
+  private async negotiatePublishSdp(restartIce: boolean = false, beforeSend?: () => void): Promise<SdpAnswer> {
     const localSdpOffer = await this.publishingPeerConnection!.createOffer({
       offerToReceiveVideo: false,
       offerToReceiveAudio: false,
@@ -1073,6 +1188,7 @@ export class BandwidthRtc {
       ),
     );
     logger.debug("publish metadata", publishMetadata);
+    beforeSend?.();
     const remoteSdpAnswer = await this.signaling.offerSdp(PEER_CONNECTION_TYPE_PUBLISH, localSdpOffer.sdp!);
 
     await this.publishingPeerConnection!.setLocalDescription(localSdpOffer);
@@ -1894,13 +2010,16 @@ export class BandwidthRtc {
     );
   }
 
-  private addStreamToPublishingPeerConnection(mediaStream: MediaStream, codecPreferences?: CodecPreferences) {
+  // Returns the transceivers it added
+  private addStreamToPublishingPeerConnection(mediaStream: MediaStream, codecPreferences?: CodecPreferences): RTCRtpTransceiver[] {
+    const added: RTCRtpTransceiver[] = [];
     mediaStream.getTracks().forEach((track) => {
       logger.debug("Adding track to publishing peer connection", track.kind, track.id, mediaStream.id);
       const transceiver = this.publishingPeerConnection!.addTransceiver(track, {
         direction: "sendonly",
         streams: [mediaStream],
       });
+      added.push(transceiver);
 
       // Inject DTMF into one audio track in the stream via the browser's native
       // RTCDTMFSender. rtpSender.dtmf can be null when the browser doesn't
@@ -1946,6 +2065,7 @@ export class BandwidthRtc {
         transceiver.setCodecPreferences(codecPreferences.video);
       }
     });
+    return added;
   }
 
   private cleanupPublishedStreams(...streams: PublishedStream[]) {
