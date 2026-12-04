@@ -28,6 +28,9 @@ const mockGateway = {
   // Calls answered only when the test releases them: a method, or "answerSdp:<peerType>"
   held: new Set<string>(),
   releases: [] as (() => void)[],
+  // close() is called on a socket whose close event never arrives (a dead network): its pending calls
+  // stay pending unless the SDK ends them itself
+  closeEventLost: false,
 };
 
 jest.mock("./rpcClient", () => {
@@ -39,7 +42,7 @@ jest.mock("./rpcClient", () => {
     calls: { method: string; params: any }[] = [];
     notifications: string[] = [];
     url: string;
-    private pending: ((error: Error) => void)[] = [];
+    private pending: { method: string; reject: (error: Error) => void }[] = [];
     constructor(url: string) {
       super();
       this.url = url;
@@ -48,7 +51,15 @@ jest.mock("./rpcClient", () => {
     setAutoReconnect() {}
     close() {
       this.ready = false;
-      this.failPending();
+      if (!mockGateway.closeEventLost) {
+        this.failPending();
+      }
+    }
+    // Like the real client's: every call still waiting fails at once with the error given for its method
+    failPendingCalls(errorFor: (method: string) => Error) {
+      const pending = this.pending;
+      this.pending = [];
+      pending.forEach(({ method, reject }) => reject(errorFor(method)));
     }
     notify(method: string) {
       this.notifications.push(method);
@@ -64,7 +75,7 @@ jest.mock("./rpcClient", () => {
         return new Promise((resolve) => mockGateway.releases.push(() => resolve(answer)));
       }
       if (mockGateway.unanswered.has(method) || mockGateway.unanswered.has(`${method}:${params?.peerType}`)) {
-        return new Promise((_, reject) => this.pending.push(reject));
+        return new Promise((_, reject) => this.pending.push({ method, reject }));
       }
       const offers = {
         publishSdpOffer: { sdpOffer: "v=0 publish-offer" },
@@ -92,7 +103,7 @@ jest.mock("./rpcClient", () => {
     private failPending() {
       const pending = this.pending;
       this.pending = [];
-      pending.forEach((reject) => reject(new Error("websocket closed before reply")));
+      pending.forEach(({ reject }) => reject(new Error("websocket closed before reply")));
     }
     open() {
       this.ready = true;
@@ -321,6 +332,7 @@ describe("bandwidthRtcV1 session recovery", () => {
     mockGateway.unanswered.clear();
     mockGateway.held.clear();
     mockGateway.releases.length = 0;
+    mockGateway.closeEventLost = false;
     peerConnections.length = 0;
     revision = 0;
     getUserMedia = jest.fn();
@@ -2684,6 +2696,50 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
       expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
 
+      await connect();
+      await publishLocal("local-2");
+      expect(offersOn(lastClient())).toHaveLength(1);
+    });
+
+    test("R-119 disconnect() while the answer to a subscribe re-offer waits for its reply, and the socket's close event never comes: connect() on the same instance, and the new session's offer is applied and answered, and its call announced", async () => {
+      mockGateway.unanswered.add("answerSdp:subscribe");
+      mockGateway.closeEventLost = true;
+      const old = lastClient();
+      lastClient().emit("sdpOffer", { sdpOffer: "v=0 subscribe-reoffer", sdpRevision: ++revision });
+      await flush();
+      expect(answersOn(old)).toHaveLength(3);
+      expect((brtc as any).offersInProgress).toBe(1);
+
+      brtc.disconnect();
+      await flush();
+      mockGateway.unanswered.clear();
+      available.mockClear();
+      mockGateway.subscribeTracks = [];
+      await connect();
+      const session = lastClient();
+      const setupAnswers = answersOn(session).length;
+      await reoffer([{ streamId: "call-2", trackId: "b-1", mid: "2" }]);
+
+      expect(available).toHaveBeenCalledTimes(1);
+      expect(answersOn(session)).toHaveLength(setupAnswers + 1);
+      expect((brtc as any).offersInProgress).toBe(0);
+    });
+
+    test("R-119 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error, and the next session's publish goes through", async () => {
+      mockGateway.unanswered.add("offerSdp");
+      mockGateway.closeEventLost = true;
+      let settledYet = false;
+      const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
+      await flush();
+      expect(offersOn(lastClient())).toHaveLength(1);
+
+      brtc.disconnect();
+      await flush();
+      expect(settledYet).toBe(true);
+      const outcome = await first;
+      expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
+
+      mockGateway.unanswered.clear();
       await connect();
       await publishLocal("local-2");
       expect(offersOn(lastClient())).toHaveLength(1);

@@ -57,6 +57,12 @@ jest.mock("./rpcClient", () => {
         }
       });
     }
+    // Like the real client's: every call still waiting fails at once with the error given
+    failPendingCalls(error: Error | ((method: string) => Error)) {
+      const pending = this.pending;
+      this.pending = [];
+      pending.forEach((reject) => reject(typeof error === "function" ? error("call") : error));
+    }
     // Like the real client: a call still waiting when the socket goes away fails
     private failPending() {
       const pending = this.pending;

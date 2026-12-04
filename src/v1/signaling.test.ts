@@ -20,6 +20,7 @@ jest.mock("rpc-websockets", () => {
         call: jest.fn().mockResolvedValue({}),
         notify: jest.fn().mockResolvedValue({}),
         close: jest.fn(),
+        failPendingCalls: jest.fn(),
         setAutoReconnect: jest.fn(),
         removeAllListeners: jest.fn(),
       };
