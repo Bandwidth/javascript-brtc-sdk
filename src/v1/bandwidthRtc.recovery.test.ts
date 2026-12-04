@@ -2640,6 +2640,70 @@ describe("bandwidthRtcV1 session recovery", () => {
     });
   });
 
+  describe("R-119 a peer connection the SDK closes while an offer is being applied on it leaves no lock held", () => {
+    // Browsers never settle setRemoteDescription, createAnswer, setLocalDescription or createOffer
+    // (Firefox: getStats too) that are in flight when the connection is closed. This makes one such
+    // step on a fake connection stay pending for good, whatever happens to the connection.
+    const hangOn = (pc: any, method: string, sdp?: string) => {
+      const original = pc[method].bind(pc);
+      pc[method] = (...args: any[]) => (sdp === undefined || args[0]?.sdp === sdp ? new Promise(() => {}) : original(...args));
+    };
+    const offersOn = (client: any) => client.calls.filter((call: any) => call.method === "offerSdp");
+    const answersOn = (client: any) => client.calls.filter((call: any) => call.method === "answerSdp");
+
+    test("R-119 disconnect() while a subscribe re-offer is being applied, then connect() on the same instance: the new session's offer is applied and answered, and its call announced", async () => {
+      hangOn(currentPeers()[1], "setRemoteDescription", "v=0 subscribe-reoffer");
+      lastClient().emit("sdpOffer", { sdpOffer: "v=0 subscribe-reoffer", sdpRevision: ++revision });
+      await flush();
+      expect((brtc as any).offersInProgress).toBe(1);
+
+      brtc.disconnect();
+      await flush();
+      available.mockClear();
+      mockGateway.subscribeTracks = [];
+      await connect();
+      const session = lastClient();
+      const setupAnswers = answersOn(session).length;
+      await reoffer([{ streamId: "call-2", trackId: "b-1", mid: "2" }]);
+
+      expect(available).toHaveBeenCalledTimes(1);
+      expect(answersOn(session)).toHaveLength(setupAnswers + 1);
+      expect((brtc as any).offersInProgress).toBe(0);
+    });
+
+    test("R-119 disconnect() while publish() is creating its offer, then connect(): that publish settles with the not-connected error, and the next publish goes through", async () => {
+      hangOn(currentPeers()[0], "createOffer");
+      let settledYet = false;
+      const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
+      await flush();
+
+      brtc.disconnect();
+      await flush();
+      expect(settledYet).toBe(true);
+      const outcome = await first;
+      expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
+      expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
+
+      await connect();
+      await publishLocal("local-2");
+      expect(offersOn(lastClient())).toHaveLength(1);
+    });
+
+    test("R-119 a recovery while a gateway publish re-offer is being applied on the old publishing connection: the rebuild closes that connection, its republish is not held at the publish lock, and the recovery completes", async () => {
+      await publishLocal("local-1");
+      hangOn(currentPeers()[0], "setRemoteDescription", "v=0 publish-reoffer");
+      lastClient().emit("sdpOffer", { peerType: "publish", sdpOffer: "v=0 publish-reoffer", sdpRevision: 1 });
+      await flush();
+
+      await loseAndRecover();
+
+      expect(recovered).toHaveBeenCalledTimes(1);
+      // The rebuild's republish of local-1
+      expect(offersOn(lastClient())).toHaveLength(1);
+      expect((brtc as any).offersInProgress).toBe(0);
+    });
+  });
+
   describe("errors", () => {
     test.each([
       ["R-05", 4401],
