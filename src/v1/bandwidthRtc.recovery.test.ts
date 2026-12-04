@@ -2721,7 +2721,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-134 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish fails with the publish-failed error, and the next session's publish goes through", async () => {
+    test("R-134 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error (its offer was sent, so it is not the publish-failed case), and the next session's publish goes through", async () => {
       mockGateway.unanswered.add("offerSdp");
       mockGateway.closeEventLost = true;
       let settledYet = false;
@@ -2734,7 +2734,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(settledYet).toBe(true);
       const outcome = await first;
       expect(outcome.error).toBeInstanceOf(BandwidthRtcError);
-      expect(outcome.error.message).toBe("Publish failed: disconnect() was called while publishing");
+      expect(outcome.error.message).toBe('Cannot call "offerSdp": not connected');
 
       mockGateway.unanswered.clear();
       await connect();
