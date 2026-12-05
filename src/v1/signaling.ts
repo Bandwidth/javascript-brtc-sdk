@@ -751,6 +751,11 @@ class Signaling extends EventEmitter {
   private endSession(error: Error) {
     const notify = !this.leaveRequested;
     logger.error(error.message);
+    // A connect() still waiting for the gateway's first ready (the setup was answered, then the
+    // gateway closed the session for good) rejects with the same error the application gets on onError
+    const connectWaiter = this.connectWaiter;
+    this.connectWaiter = undefined;
+    connectWaiter?.reject(error);
     this.settleSessionWaiters(error);
     this.state = "ending";
     const socket = this.socketGeneration;
