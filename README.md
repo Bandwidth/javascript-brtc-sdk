@@ -168,7 +168,7 @@ bandwidthRtc.onReconnected(() => hideBanner());
     - `CONNECTION_LOST` (terminal): the connection was lost and could not be re-established.
     - `CONNECTION_CLOSED` (terminal): the gateway closed the session with a code that ends it.
     - `CONNECT_FAILED` (terminal): `connect()` could not set the session up.
-    - `REPUBLISH_FAILED` (not terminal): re-publishing local media after a reconnect failed; the session is up but does not send that media.
+    - `REPUBLISH_FAILED` (not terminal): re-publishing local media after a reconnect failed; the session is up but does not send that media. It comes after `onReconnected`.
 
 ```javascript
 bandwidthRtc.onError((error) => {
