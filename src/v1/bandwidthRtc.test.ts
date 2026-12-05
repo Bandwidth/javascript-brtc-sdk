@@ -5,15 +5,22 @@ import logger from "../logging";
 
 // Mock Signaling class
 jest.mock("./signaling", () => {
-  return jest.fn().mockImplementation(() => ({
-    on: jest.fn(),
-    connect: jest.fn().mockResolvedValue(undefined),
-    disconnect: jest.fn(),
-    setRecoverSessionParams: jest.fn(),
-    reportConnectionLost: jest.fn(),
-    isRecovering: false,
-    socketId: 0,
-  }));
+  return jest.fn().mockImplementation(() => {
+    const signaling = {
+      on: jest.fn(),
+      connect: jest.fn().mockResolvedValue(undefined),
+      // Counted like the real Signaling: a batch of application callbacks stops when it changes
+      disconnectCount: 0,
+      disconnect: jest.fn(() => {
+        signaling.disconnectCount++;
+      }),
+      setRecoverSessionParams: jest.fn(),
+      reportConnectionLost: jest.fn(),
+      isRecovering: false,
+      socketId: 0,
+    };
+    return signaling;
+  });
 });
 
 // Mock DiagnosticsBatcher

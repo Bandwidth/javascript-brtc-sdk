@@ -423,6 +423,14 @@ class Signaling extends EventEmitter {
     return (this.state === "recovering" || this.state === "rebuilding") && !this.leaveRequested;
   }
 
+  /**
+   * How many times disconnect() has been called on this instance. A batch of application callbacks
+   * stops when it changes: once the application has disconnected, it hears nothing more about that session.
+   */
+  get disconnectCount(): number {
+    return this.disconnectRequests;
+  }
+
   /** Identifies the current socket; it changes whenever that socket is replaced or dropped. */
   get socketId(): number {
     return this.socketGeneration;

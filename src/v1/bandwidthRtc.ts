@@ -19,6 +19,7 @@ import {
   RtcStream,
 } from "../types";
 import { DiagnosticsBatcher } from "./diagnostics";
+import { RecoveryCallbacks, CallbackBatch, callApp } from "./recoveryCallbacks";
 import { RemoteStreams } from "./remoteStreams";
 import Signaling from "./signaling";
 import {
@@ -201,10 +202,6 @@ export class BandwidthRtc {
   // holds only ended tracks stops playing and does not resume when a new track is added
   private retainedSubscribingPeers: Set<RTCPeerConnection> = new Set();
 
-  // Counts the application's disconnect() calls. Stream callbacks delivered in a batch stop as soon
-  // as it changes: once the application has disconnected, it hears nothing more about that session.
-  private disconnects = 0;
-
   // True while init() builds peer connections; a recovery cannot complete before it finishes
   private buildingPeers = false;
 
@@ -230,23 +227,15 @@ export class BandwidthRtc {
   // The same details keyed by stream id, from gateways that send streamMetadata; looked up first
   private subscribeStreamMetadata: Map<string, TrackMetadata> = new Map();
 
-  // onStreamAvailable announcements of calls first offered while the session is being recovered,
-  // keyed by stream id, in arrival order. The offer itself is applied and answered when it arrives;
-  // only the announcement waits, and is delivered once the recovery completes, after onReconnected,
-  // so an action the application makes from inside it is sent. It is dropped, with no
-  // onStreamUnavailable, if its stream ends first, the attempt it came in fails, the recovery fails
-  // or the application disconnects: the application never heard of that call. This orders callbacks only; nothing the
-  // application asks for is kept.
-  private heldAnnouncements: Map<string, RtcStream> = new Map();
+  // The callbacks that wait for a recovery's outcome: announcements of calls first offered during
+  // the recovery, and the ends of calls the application holds. Their batches stop once the
+  // application calls disconnect(), which signaling counts.
+  private recoveryCallbacks = new RecoveryCallbacks(() => this.signaling.disconnectCount);
   // publish() calls whose offer was written and whose answer was lost with the connection, waiting for
   // the recovery to re-publish their stream (awaitRecoveryForPublish)
   private publishesAwaitingRecovery: { streamId: string; resolve: () => void; reject: (error: Error) => void }[] = [];
   // Every publish() from its call until it settles
   private publishesInProgress = new Set<PublishInProgress>();
-
-  // Call streams the application holds that ended while the session was being recovered; their
-  // onStreamUnavailable comes with the recovery's outcome (the completion batch or the terminal end)
-  private endedDuringRecovery: MediaStream[] = [];
 
   /**
    * Construct a new instance of BandwidthRtc
@@ -271,13 +260,12 @@ export class BandwidthRtc {
       this.closeRetainedSubscribingPeers();
       // A later session must not offer these to the gateway as streams to recover
       this.remoteStreams.clear();
-      this.heldAnnouncements.clear();
-      this.endedDuringRecovery = [];
+      this.recoveryCallbacks.clear();
     });
     // Fired once per loss, when the recovery starts; a failed attempt of the same recovery does not fire it again
     this.signaling.on("connectionLost", () => {
       this.stopHeartbeatWatchdogs();
-      this.callApp("onReconnecting", this.reconnectingHandler);
+      callApp("onReconnecting", this.reconnectingHandler);
     });
     this.signaling.on("recovered", (result: RecoverSessionResult) => this.init(result, true, true));
     this.signaling.on("sessionEnded", (error: Error) => this.handleSessionEnded(error));
@@ -420,21 +408,6 @@ export class BandwidthRtc {
    */
   onReconnected(callback: { (): void }): void {
     this.reconnectedHandler = callback;
-  }
-
-  // An application callback that throws must not stop the SDK's work around it: starting the
-  // recovery, the rest of a recovery's completion batch, or the rest of the session's terminal end.
-  // Used for onReconnecting and for every callback of those two batches; the stream callbacks
-  // elsewhere are called directly.
-  private callApp<A extends unknown[]>(name: string, callback: ((...args: A) => void) | undefined, ...args: A) {
-    if (!callback) {
-      return;
-    }
-    try {
-      callback(...args);
-    } catch (err) {
-      logger.error(`The application's ${name} callback threw`, err);
-    }
   }
 
   /**
@@ -1026,7 +999,6 @@ export class BandwidthRtc {
    */
   disconnect() {
     logger.info("Disconnecting");
-    this.disconnects++;
     this.publishesInProgress.forEach((progress) => {
       if (!progress.sessionEnd) {
         progress.sessionEnd = { by: "disconnect" };
@@ -1042,8 +1014,7 @@ export class BandwidthRtc {
     this.subscribingPeerConnection = undefined;
     this.closeRetainedSubscribingPeers();
     this.remoteStreams.clear();
-    this.heldAnnouncements.clear();
-    this.endedDuringRecovery = [];
+    this.recoveryCallbacks.clear();
     // While reconnecting, signaling sends the leave once the session is back. A peer-connection
     // build still running stops, because the socket it was started for is dropped here.
     this.signaling.disconnect();
@@ -1222,12 +1193,11 @@ export class BandwidthRtc {
    * it is announced once the recovery completes.
    */
   private dropUnannouncedStreams() {
-    for (const streamId of this.heldAnnouncements.keys()) {
+    for (const streamId of this.recoveryCallbacks.dropAllHeld()) {
       logger.info(`Call stream ${streamId} was new in a failed attempt; it is not presented again`);
       this.remoteStreams.forget(streamId);
       this.activeCallStreamIds.delete(streamId);
     }
-    this.heldAnnouncements.clear();
   }
 
   /**
@@ -1248,15 +1218,13 @@ export class BandwidthRtc {
     this.publishingPeerConnection = undefined;
     this.subscribingPeerConnection = undefined;
     this.closeRetainedSubscribingPeers();
-    // A call first offered during the failed recovery was never announced, so it gets no end either
-    const held = this.heldAnnouncements;
-    this.heldAnnouncements = new Map();
-    // Calls that ended during the failed recovery are reported first, then every call still held
-    const ended = [...this.endedDuringRecovery, ...this.remoteStreams.endAll()];
-    this.endedDuringRecovery = [];
-    const disconnects = this.disconnects;
+    // A call first offered during the failed recovery was never announced, so it gets no end either.
+    // Calls that ended during the failed recovery are reported first, then every call still held.
+    const { held, ended: endedDuringRecovery } = this.recoveryCallbacks.take();
+    const ended = [...endedDuringRecovery, ...this.remoteStreams.endAll()];
+    const batch = this.recoveryCallbacks.batch();
     for (const appStream of ended) {
-      if (this.disconnects !== disconnects) {
+      if (batch.stopped) {
         return;
       }
       if (held.has(appStream.id)) {
@@ -1264,7 +1232,7 @@ export class BandwidthRtc {
       }
       logger.debug("onStreamUnavailable", appStream.id);
       // A throwing callback must not skip the other streams or the terminal error that follows
-      this.callApp("onStreamUnavailable", this.streamUnavailableHandler, {
+      batch.call("onStreamUnavailable", this.streamUnavailableHandler, {
         mediaTypes: [MediaType.AUDIO],
         mediaStream: appStream,
       });
@@ -1629,14 +1597,12 @@ export class BandwidthRtc {
     const { rewired, lost } = this.remoteStreams.completeRebuild();
     // A call first offered during this recovery is announced last, as new; it is neither ended nor
     // recovered for the application, which has not heard of it yet
-    const held = this.heldAnnouncements;
-    this.heldAnnouncements = new Map();
+    const { held, ended: endedDuringRecovery } = this.recoveryCallbacks.take();
     // Streams that ended while the session was being recovered, then those that did not come back
-    const ended = [...this.endedDuringRecovery, ...lost];
-    this.endedDuringRecovery = [];
-    const disconnects = this.disconnects;
+    const ended = [...endedDuringRecovery, ...lost];
+    const batch = this.recoveryCallbacks.batch();
     for (const appStream of ended) {
-      if (this.disconnects !== disconnects) {
+      if (batch.stopped) {
         return;
       }
       if (held.has(appStream.id)) {
@@ -1644,34 +1610,34 @@ export class BandwidthRtc {
         continue;
       }
       logger.info(`Call stream ${appStream.id} ended during the outage`);
-      this.callApp("onStreamUnavailable", this.streamUnavailableHandler, {
+      batch.call("onStreamUnavailable", this.streamUnavailableHandler, {
         mediaTypes: [MediaType.AUDIO],
         mediaStream: appStream,
       });
     }
-    if (this.disconnects !== disconnects) {
+    if (batch.stopped) {
       return;
     }
     // The lost streams are forgotten, so the old connection that still fed them can close
     this.releaseRetainedSubscribingPeers();
     this.reportRewiredStreams(
       rewired.filter(({ appStream }) => !held.has(appStream.id)),
-      true,
+      batch,
     );
-    if (this.disconnects !== disconnects) {
+    if (batch.stopped) {
       return;
     }
-    this.callApp("onReconnected", this.reconnectedHandler);
+    batch.call("onReconnected", this.reconnectedHandler);
     // The session is back, so an action the application makes from inside an announcement is sent
     for (const [streamId, announcement] of held) {
-      if (this.disconnects !== disconnects) {
+      if (batch.stopped) {
         return;
       }
       if (!this.remoteStreams.holdsStream(streamId)) {
         continue;
       }
       logger.debug("onStreamAvailable", streamId);
-      this.callApp("onStreamAvailable", this.streamAvailableHandler, announcement);
+      batch.call("onStreamAvailable", this.streamAvailableHandler, announcement);
     }
   }
 
@@ -1864,7 +1830,7 @@ export class BandwidthRtc {
     if (this.signaling.isRecovering) {
       // The offer is applied and answered now; only the announcement waits for the recovery to complete
       logger.debug("onStreamAvailable held until the recovery completes", stream.id, metadata);
-      this.heldAnnouncements.set(stream.id, announcement);
+      this.recoveryCallbacks.hold(stream.id, announcement);
       return;
     }
     logger.debug("onStreamAvailable", stream.id, metadata);
@@ -1904,7 +1870,7 @@ export class BandwidthRtc {
     if (this.activeCallStreamIds.delete(stream.id) && this.activeCallStreamIds.size === 0) {
       this.endInCallStatsTrace(CALL_ENDED_REASON);
     }
-    if (this.heldAnnouncements.delete(appStream.id)) {
+    if (this.recoveryCallbacks.dropHeld(appStream.id)) {
       logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
       return;
     }
@@ -1913,7 +1879,7 @@ export class BandwidthRtc {
       // one the recovery brought back and the next offer then removed: it is reported with the
       // rest of the recovery's outcome, at its completion or at the session's terminal end
       logger.info(`Call stream ${appStream.id} ended during the recovery`);
-      this.endedDuringRecovery.push(appStream);
+      this.recoveryCallbacks.streamEnded(appStream);
       return;
     }
     logger.debug("onStreamUnavailable", stream.id);
@@ -1923,18 +1889,20 @@ export class BandwidthRtc {
     });
   }
 
-  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. inCompletionBatch:
-  // reported by a recovery's completion, where a throwing callback must not skip the rest of the batch.
-  private reportRewiredStreams(rewired: { appStream: MediaStream; trackIds: { [oldTrackId: string]: string } }[], inCompletionBatch = false) {
-    const disconnects = this.disconnects;
+  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. batch: reported
+  // by a recovery's completion batch, where a throwing callback must not skip the rest of the batch.
+  // Without one (a re-offer outside a recovery) the callback is called directly, and the reports
+  // still stop once the application calls disconnect() from inside one.
+  private reportRewiredStreams(rewired: { appStream: MediaStream; trackIds: { [oldTrackId: string]: string } }[], batch?: CallbackBatch) {
+    const guard = batch ?? this.recoveryCallbacks.batch();
     for (const { appStream, trackIds } of rewired) {
-      if (this.disconnects !== disconnects) {
+      if (guard.stopped) {
         return;
       }
       logger.info(`Call stream ${appStream.id} rewired to new tracks`, trackIds);
       const event = { streamId: appStream.id, mediaStream: appStream, trackIds };
-      if (inCompletionBatch) {
-        this.callApp("onStreamRecovered", this.streamRecoveredHandler, event);
+      if (batch) {
+        batch.call("onStreamRecovered", this.streamRecoveredHandler, event);
       } else {
         this.streamRecoveredHandler?.(event);
       }
