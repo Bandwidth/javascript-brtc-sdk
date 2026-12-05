@@ -64,11 +64,22 @@ const RECOVERING_MESSAGE = "Not connected: recovering";
 const PUBLISH_FAILED_DISCONNECTED_MESSAGE = "Publish failed: disconnect() was called while publishing";
 
 /**
- * What happened to the session while a publish() was in progress, as disconnect() and the session's
- * end record it, whichever came first (endedWith: the terminal error of a session that ended for good). kept: its offer was sent and its answer lost with a loss, so it waits for the recovery
- * and settles on those terms instead.
+ * Where a publish() is, from its call until it settles:
+ * - preparing: getting its media, waiting for the publish lock, creating its offer;
+ * - notSent: the connection was lost before its offer was sent, so it is never sent;
+ * - awaitingAnswer: its offer was handed to the socket, and its answer has not come;
+ * - applyingAnswer: its answer came and is being applied;
+ * - keptForRecovery: its offer was sent and its answer was lost with the connection, so it waits for
+ *   the recovery and settles on those terms.
  */
-type PublishInProgress = { disconnected?: boolean; endedWith?: Error; kept?: boolean; awaitingAnswer?: boolean };
+type PublishStep = "preparing" | "notSent" | "awaitingAnswer" | "applyingAnswer" | "keptForRecovery";
+
+/**
+ * A publish() in progress: its step, and how the session ended while it was in progress, if it did.
+ * The application's disconnect() counts only if the session had not already ended for good; an end
+ * for good (with its terminal error) counts unless the application had disconnected first.
+ */
+type PublishInProgress = { step: PublishStep; sessionEnd?: { by: "disconnect" } | { by: "end"; error: Error } };
 
 /**
  * The error an application action gets while the SDK is recovering the session: it fails at once and
@@ -442,7 +453,7 @@ export class BandwidthRtc {
     alias?: string,
     codecPreferences?: CodecPreferences,
   ): Promise<RtcStream> {
-    const progress: PublishInProgress = {};
+    const progress: PublishInProgress = { step: "preparing" };
     this.publishesInProgress.add(progress);
     try {
       return await this.publishStream(progress, input, audioLevelChangeHandler, alias, codecPreferences);
@@ -450,13 +461,14 @@ export class BandwidthRtc {
       // The application's own disconnect() met this publish() before its offer was sent, or while its
       // answer was applied: it fails saying so. One whose offer was sent and waits for its answer keeps
       // the not-connected error of its lost request, and one kept across a loss settles on its own terms.
-      if (progress.disconnected && !progress.kept && !progress.awaitingAnswer) {
+      const { step, sessionEnd } = progress;
+      if (sessionEnd?.by === "disconnect" && step !== "keptForRecovery" && step !== "awaitingAnswer") {
         throw new BandwidthRtcError(PUBLISH_FAILED_DISCONNECTED_MESSAGE);
       }
       // The session ended for good while this publish() was in progress, at whatever step: it fails with
       // that terminal error, as one kept across a loss does when the recovery ends.
-      if (progress.endedWith && !progress.kept) {
-        throw progress.endedWith;
+      if (sessionEnd?.by === "end" && step !== "keptForRecovery") {
+        throw sessionEnd.error;
       }
       throw err;
     } finally {
@@ -525,22 +537,14 @@ export class BandwidthRtc {
     }
 
     // The connection may be lost while this publish waits for the microphone, the publish lock or its
-    // offer. Its offer is then not sent at all, now or later: see refuseIfLost().
-    let notSent = false;
+    // offer. Its offer is then not sent at all, now or later.
     const refuseIfLost = () => {
       const lost = this.connectionLostSince(socketId, "offerSdp");
       if (lost) {
-        notSent = true;
+        progress.step = "notSent";
         throw lost;
       }
     };
-
-    // Set once the offer is handed to the socket: refuseIfLost has passed and the send follows it
-    // with no wait in between
-    let written = false;
-    // The offer was written and its answer was lost with the connection: the stream stays published
-    // and this publish() completes with the recovery (awaitRecoveryForPublish)
-    let keptForRecovery = false;
 
     // addStreamToPublishingPeerConnection, the publishedStreams entry, and the negotiation all
     // have to happen atomically: an unpublish() racing in between would otherwise remove a
@@ -563,32 +567,32 @@ export class BandwidthRtc {
         try {
           return await this.negotiatePublishSdp(
             false,
+            // Right before the offer is handed to the socket, with no wait in between
             () => {
               refuseIfLost();
-              written = true;
-              progress.awaitingAnswer = true;
+              progress.step = "awaitingAnswer";
             },
             () => {
-              progress.awaitingAnswer = false;
+              progress.step = "applyingAnswer";
             },
           );
         } catch (err) {
-          if (notSent) {
+          if (progress.step === "notSent") {
             // Nothing of this publish reached the gateway: take the stream back, so no recovery
             // presents or re-publishes a stream whose publish() failed
             this.withdrawUnsentPublish(pc, added, mediaStream, previous, hadDtmfSender);
-          } else if (written && this.lostToRecovery(socketId)) {
-            // The offer went out and the connection was lost before its answer: the stream is kept.
-            // The lock is released here, so the recovery can re-publish it.
-            keptForRecovery = true;
-            progress.kept = true;
+          } else if ((progress.step === "awaitingAnswer" || progress.step === "applyingAnswer") && this.lostToRecovery(socketId)) {
+            // The offer went out and the connection was lost before its answer was applied: the stream
+            // is kept. The lock is released here, so the recovery can re-publish it.
+            progress.step = "keptForRecovery";
             return undefined;
           }
           throw err;
         }
       });
     } catch (err) {
-      if (notSent || progress.endedWith) {
+      const notSent = progress.step === "notSent";
+      if (notSent || progress.sessionEnd?.by === "end") {
         // The session ended for good with the offer sent: the stream is not published in any session
         if (!notSent && this.publishedStreams.get(mediaStream.id)?.mediaStream === mediaStream) {
           this.publishedStreams.delete(mediaStream.id);
@@ -602,7 +606,7 @@ export class BandwidthRtc {
       }
       throw err;
     }
-    if (keptForRecovery) {
+    if (progress.step === "keptForRecovery") {
       await this.awaitRecoveryForPublish(mediaStream, constraints, audioLevelDetector);
     }
     // TODO:
@@ -1024,8 +1028,8 @@ export class BandwidthRtc {
     logger.info("Disconnecting");
     this.disconnects++;
     this.publishesInProgress.forEach((progress) => {
-      if (!progress.endedWith) {
-        progress.disconnected = true;
+      if (!progress.sessionEnd) {
+        progress.sessionEnd = { by: "disconnect" };
       }
     });
     this.settlePublishesAwaitingRecovery(new BandwidthRtcError(`Cannot call "offerSdp": not connected`));
@@ -1234,8 +1238,8 @@ export class BandwidthRtc {
     this.endInCallStatsTrace("session ended");
     this.settlePublishesAwaitingRecovery(error);
     this.publishesInProgress.forEach((progress) => {
-      if (!progress.disconnected) {
-        progress.endedWith = error;
+      if (progress.sessionEnd?.by !== "disconnect") {
+        progress.sessionEnd = { by: "end", error };
       }
     });
     this.stopHeartbeatWatchdogs();
