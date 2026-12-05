@@ -19,6 +19,7 @@ import {
   RtcStream,
 } from "../types";
 import { DiagnosticsBatcher } from "./diagnostics";
+import { RecoveryCallbacks, CallbackBatch, callApp } from "./recoveryCallbacks";
 import { RemoteStreams } from "./remoteStreams";
 import Signaling from "./signaling";
 import { OfferedTrack, offeredTracksByMid } from "./offeredTracks";
@@ -65,11 +66,22 @@ const RECOVERING_MESSAGE = "Not connected: recovering";
 const PUBLISH_FAILED_DISCONNECTED_MESSAGE = "Publish failed: disconnect() was called while publishing";
 
 /**
- * What happened to the session while a publish() was in progress, as disconnect() and the session's
- * end record it, whichever came first (endedWith: the terminal error of a session that ended for good). kept: its offer was sent and its answer lost with a loss, so it waits for the recovery
- * and settles on those terms instead.
+ * Where a publish() is, from its call until it settles:
+ * - preparing: getting its media, waiting for the publish lock, creating its offer;
+ * - notSent: the connection was lost before its offer was sent, so it is never sent;
+ * - awaitingAnswer: its offer was handed to the socket, and its answer has not come;
+ * - applyingAnswer: its answer came and is being applied;
+ * - keptForRecovery: its offer was sent and its answer was lost with the connection, so it waits for
+ *   the recovery and settles on those terms.
  */
-type PublishInProgress = { disconnected?: boolean; endedWith?: Error; kept?: boolean; awaitingAnswer?: boolean };
+type PublishStep = "preparing" | "notSent" | "awaitingAnswer" | "applyingAnswer" | "keptForRecovery";
+
+/**
+ * A publish() in progress: its step, and how the session ended while it was in progress, if it did.
+ * The application's disconnect() counts only if the session had not already ended for good; an end
+ * for good (with its terminal error) counts unless the application had disconnected first.
+ */
+type PublishInProgress = { step: PublishStep; sessionEnd?: { by: "disconnect" } | { by: "end"; error: Error } };
 
 /**
  * The error an application action gets while the SDK is recovering the session: it fails at once and
@@ -191,10 +203,6 @@ export class BandwidthRtc {
   // holds only ended tracks stops playing and does not resume when a new track is added
   private retainedSubscribingPeers: Set<RTCPeerConnection> = new Set();
 
-  // Counts the application's disconnect() calls. Stream callbacks delivered in a batch stop as soon
-  // as it changes: once the application has disconnected, it hears nothing more about that session.
-  private disconnects = 0;
-
   // True while init() builds peer connections; a recovery cannot complete before it finishes
   private buildingPeers = false;
 
@@ -224,23 +232,15 @@ export class BandwidthRtc {
   // track id the gateway keyed a call's details by, which a reused receiver's track does not have
   private offeredSubscribeTracks: Map<string, OfferedTrack> = new Map();
 
-  // onStreamAvailable announcements of calls first offered while the session is being recovered,
-  // keyed by stream id, in arrival order. The offer itself is applied and answered when it arrives;
-  // only the announcement waits, and is delivered once the recovery completes, after onReconnected,
-  // so an action the application makes from inside it is sent. It is dropped, with no
-  // onStreamUnavailable, if its stream ends first, the attempt it came in fails, the recovery fails
-  // or the application disconnects: the application never heard of that call. This orders callbacks only; nothing the
-  // application asks for is kept.
-  private heldAnnouncements: Map<string, RtcStream> = new Map();
+  // The callbacks that wait for a recovery's outcome: announcements of calls first offered during
+  // the recovery, and the ends of calls the application holds. Their batches stop once the
+  // application calls disconnect(), which signaling counts.
+  private recoveryCallbacks = new RecoveryCallbacks(() => this.signaling.disconnectCount);
   // publish() calls whose offer was written and whose answer was lost with the connection, waiting for
   // the recovery to re-publish their stream (awaitRecoveryForPublish)
   private publishesAwaitingRecovery: { streamId: string; resolve: () => void; reject: (error: Error) => void }[] = [];
   // Every publish() from its call until it settles
   private publishesInProgress = new Set<PublishInProgress>();
-
-  // Call streams the application holds that ended while the session was being recovered; their
-  // onStreamUnavailable comes with the recovery's outcome (the completion batch or the terminal end)
-  private endedDuringRecovery: MediaStream[] = [];
 
   /**
    * Construct a new instance of BandwidthRtc
@@ -265,17 +265,21 @@ export class BandwidthRtc {
       this.closeRetainedSubscribingPeers();
       // A later session must not offer these to the gateway as streams to recover
       this.remoteStreams.clear();
-      this.heldAnnouncements.clear();
-      this.endedDuringRecovery = [];
+      this.recoveryCallbacks.clear();
     });
     // Fired once per loss, when the recovery starts; a failed attempt of the same recovery does not fire it again
     this.signaling.on("connectionLost", () => {
       this.stopHeartbeatWatchdogs();
-      this.callApp("onReconnecting", this.reconnectingHandler);
+      callApp("onReconnecting", this.reconnectingHandler);
     });
     this.signaling.on("recovered", (result: RecoverSessionResult) => this.init(result, true, true));
     this.signaling.on("sessionEnded", (error: Error) => this.handleSessionEnded(error));
-    this.signaling.setRecoverSessionParams(() => this.recoverSessionParams());
+    // Called as each recovery attempt starts. A call stream first offered during an earlier, failed
+    // attempt is forgotten first, so the list presents only the streams the application holds.
+    this.signaling.setRecoverSessionParams(() => {
+      this.dropUnannouncedStreams();
+      return this.recoverSessionParams();
+    });
 
     this.setMicEnabled = this.setMicEnabled.bind(this);
     this.setCameraEnabled = this.setCameraEnabled.bind(this);
@@ -411,21 +415,6 @@ export class BandwidthRtc {
     this.reconnectedHandler = callback;
   }
 
-  // An application callback that throws must not stop the SDK's work around it: starting the
-  // recovery, the rest of a recovery's completion batch, or the rest of the session's terminal end.
-  // Used for onReconnecting and for every callback of those two batches; the stream callbacks
-  // elsewhere are called directly.
-  private callApp<A extends unknown[]>(name: string, callback: ((...args: A) => void) | undefined, ...args: A) {
-    if (!callback) {
-      return;
-    }
-    try {
-      callback(...args);
-    } catch (err) {
-      logger.error(`The application's ${name} callback threw`, err);
-    }
-  }
-
   /**
    * Publish media to the Bandwidth WebRTC platform
    *
@@ -442,7 +431,7 @@ export class BandwidthRtc {
     alias?: string,
     codecPreferences?: CodecPreferences,
   ): Promise<RtcStream> {
-    const progress: PublishInProgress = {};
+    const progress: PublishInProgress = { step: "preparing" };
     this.publishesInProgress.add(progress);
     try {
       return await this.publishStream(progress, input, audioLevelChangeHandler, alias, codecPreferences);
@@ -450,13 +439,14 @@ export class BandwidthRtc {
       // The application's own disconnect() met this publish() before its offer was sent, or while its
       // answer was applied: it fails saying so. One whose offer was sent and waits for its answer keeps
       // the not-connected error of its lost request, and one kept across a loss settles on its own terms.
-      if (progress.disconnected && !progress.kept && !progress.awaitingAnswer) {
+      const { step, sessionEnd } = progress;
+      if (sessionEnd?.by === "disconnect" && step !== "keptForRecovery" && step !== "awaitingAnswer") {
         throw new BandwidthRtcError(PUBLISH_FAILED_DISCONNECTED_MESSAGE);
       }
       // The session ended for good while this publish() was in progress, at whatever step: it fails with
       // that terminal error, as one kept across a loss does when the recovery ends.
-      if (progress.endedWith && !progress.kept) {
-        throw progress.endedWith;
+      if (sessionEnd?.by === "end" && step !== "keptForRecovery") {
+        throw sessionEnd.error;
       }
       throw err;
     } finally {
@@ -525,22 +515,14 @@ export class BandwidthRtc {
     }
 
     // The connection may be lost while this publish waits for the microphone, the publish lock or its
-    // offer. Its offer is then not sent at all, now or later: see refuseIfLost().
-    let notSent = false;
+    // offer. Its offer is then not sent at all, now or later.
     const refuseIfLost = () => {
       const lost = this.connectionLostSince(socketId, "offerSdp");
       if (lost) {
-        notSent = true;
+        progress.step = "notSent";
         throw lost;
       }
     };
-
-    // Set once the offer is handed to the socket: refuseIfLost has passed and the send follows it
-    // with no wait in between
-    let written = false;
-    // The offer was written and its answer was lost with the connection: the stream stays published
-    // and this publish() completes with the recovery (awaitRecoveryForPublish)
-    let keptForRecovery = false;
 
     // addStreamToPublishingPeerConnection, the publishedStreams entry, and the negotiation all
     // have to happen atomically: an unpublish() racing in between would otherwise remove a
@@ -563,32 +545,32 @@ export class BandwidthRtc {
         try {
           return await this.negotiatePublishSdp(
             false,
+            // Right before the offer is handed to the socket, with no wait in between
             () => {
               refuseIfLost();
-              written = true;
-              progress.awaitingAnswer = true;
+              progress.step = "awaitingAnswer";
             },
             () => {
-              progress.awaitingAnswer = false;
+              progress.step = "applyingAnswer";
             },
           );
         } catch (err) {
-          if (notSent) {
+          if (progress.step === "notSent") {
             // Nothing of this publish reached the gateway: take the stream back, so no recovery
             // presents or re-publishes a stream whose publish() failed
             this.withdrawUnsentPublish(pc, added, mediaStream, previous, hadDtmfSender);
-          } else if (written && this.lostToRecovery(socketId)) {
-            // The offer went out and the connection was lost before its answer: the stream is kept.
-            // The lock is released here, so the recovery can re-publish it.
-            keptForRecovery = true;
-            progress.kept = true;
+          } else if ((progress.step === "awaitingAnswer" || progress.step === "applyingAnswer") && this.lostToRecovery(socketId)) {
+            // The offer went out and the connection was lost before its answer was applied: the stream
+            // is kept. The lock is released here, so the recovery can re-publish it.
+            progress.step = "keptForRecovery";
             return undefined;
           }
           throw err;
         }
       });
     } catch (err) {
-      if (notSent || progress.endedWith) {
+      const notSent = progress.step === "notSent";
+      if (notSent || progress.sessionEnd?.by === "end") {
         // The session ended for good with the offer sent: the stream is not published in any session
         if (!notSent && this.publishedStreams.get(mediaStream.id)?.mediaStream === mediaStream) {
           this.publishedStreams.delete(mediaStream.id);
@@ -602,7 +584,7 @@ export class BandwidthRtc {
       }
       throw err;
     }
-    if (keptForRecovery) {
+    if (progress.step === "keptForRecovery") {
       await this.awaitRecoveryForPublish(mediaStream, constraints, audioLevelDetector);
     }
     // TODO:
@@ -1022,10 +1004,9 @@ export class BandwidthRtc {
    */
   disconnect() {
     logger.info("Disconnecting");
-    this.disconnects++;
     this.publishesInProgress.forEach((progress) => {
-      if (!progress.endedWith) {
-        progress.disconnected = true;
+      if (!progress.sessionEnd) {
+        progress.sessionEnd = { by: "disconnect" };
       }
     });
     this.settlePublishesAwaitingRecovery(new BandwidthRtcError(`Cannot call "offerSdp": not connected`));
@@ -1038,8 +1019,7 @@ export class BandwidthRtc {
     this.subscribingPeerConnection = undefined;
     this.closeRetainedSubscribingPeers();
     this.remoteStreams.clear();
-    this.heldAnnouncements.clear();
-    this.endedDuringRecovery = [];
+    this.recoveryCallbacks.clear();
     // While reconnecting, signaling sends the leave once the session is back. A peer-connection
     // build still running stops, because the socket it was started for is dropped here.
     this.signaling.disconnect();
@@ -1092,10 +1072,17 @@ export class BandwidthRtc {
   }
 
   /**
-   * Whether the connection a request was written on was lost, and the session is being recovered. A
-   * loss changes the socket and puts the signaling in its recovering state before it fails the old
-   * socket's requests, so this holds when such a request's failure is seen. disconnect(), or a close
-   * that ends the session, fails them too but leaves no recovery, so it does not.
+   * Whether the connection a request was written on was lost, and the session is being recovered.
+   * disconnect(), or a close that ends the session, fails such a request too but leaves no recovery,
+   * so for them this is false.
+   *
+   * Why this is right when the request's failure is seen: a loss (Signaling.connectionLost) first
+   * drops the socket, which rejects every request still waiting on it, and only then sets the
+   * recovering state. Both happen in one synchronous turn, and a rejection reaches its awaiting code
+   * only as a microtask after that turn, so by then the state is already recovering. This depends on
+   * closeSocket() and the state change staying in one synchronous turn: if either became
+   * asynchronous, a publish() whose answer was lost with the connection would fail instead of being
+   * kept for the recovery.
    */
   private lostToRecovery(socketId: number): boolean {
     return this.signaling.isRecovering && this.signaling.socketId !== socketId;
@@ -1194,10 +1181,10 @@ export class BandwidthRtc {
     }
   }
 
-  // What recoverSession tells the gateway this device was publishing and receiving. Built as each
-  // attempt starts, so it lists exactly the call streams the application holds.
+  // What recoverSession tells the gateway this device was publishing and receiving. Read as each
+  // attempt starts, after dropUnannouncedStreams(), so it lists exactly the call streams the
+  // application holds.
   private recoverSessionParams(): RecoverSessionParams {
-    this.dropUnannouncedStreams();
     return {
       publishStreamIds: [...this.publishedStreams.keys()],
       subscribeStreams: this.remoteStreams.subscribeStreams(),
@@ -1211,12 +1198,11 @@ export class BandwidthRtc {
    * it is announced once the recovery completes.
    */
   private dropUnannouncedStreams() {
-    for (const streamId of this.heldAnnouncements.keys()) {
+    for (const streamId of this.recoveryCallbacks.dropAllHeld()) {
       logger.info(`Call stream ${streamId} was new in a failed attempt; it is not presented again`);
       this.remoteStreams.forget(streamId);
       this.activeCallStreamIds.delete(streamId);
     }
-    this.heldAnnouncements.clear();
   }
 
   /**
@@ -1227,8 +1213,8 @@ export class BandwidthRtc {
     this.endInCallStatsTrace("session ended");
     this.settlePublishesAwaitingRecovery(error);
     this.publishesInProgress.forEach((progress) => {
-      if (!progress.disconnected) {
-        progress.endedWith = error;
+      if (progress.sessionEnd?.by !== "disconnect") {
+        progress.sessionEnd = { by: "end", error };
       }
     });
     this.stopHeartbeatWatchdogs();
@@ -1237,15 +1223,13 @@ export class BandwidthRtc {
     this.publishingPeerConnection = undefined;
     this.subscribingPeerConnection = undefined;
     this.closeRetainedSubscribingPeers();
-    // A call first offered during the failed recovery was never announced, so it gets no end either
-    const held = this.heldAnnouncements;
-    this.heldAnnouncements = new Map();
-    // Calls that ended during the failed recovery are reported first, then every call still held
-    const ended = [...this.endedDuringRecovery, ...this.remoteStreams.endAll()];
-    this.endedDuringRecovery = [];
-    const disconnects = this.disconnects;
+    // A call first offered during the failed recovery was never announced, so it gets no end either.
+    // Calls that ended during the failed recovery are reported first, then every call still held.
+    const { held, ended: endedDuringRecovery } = this.recoveryCallbacks.take();
+    const ended = [...endedDuringRecovery, ...this.remoteStreams.endAll()];
+    const batch = this.recoveryCallbacks.batch();
     for (const appStream of ended) {
-      if (this.disconnects !== disconnects) {
+      if (batch.stopped) {
         return;
       }
       if (held.has(appStream.id)) {
@@ -1253,7 +1237,7 @@ export class BandwidthRtc {
       }
       logger.debug("onStreamUnavailable", appStream.id);
       // A throwing callback must not skip the other streams or the terminal error that follows
-      this.callApp("onStreamUnavailable", this.streamUnavailableHandler, {
+      batch.call("onStreamUnavailable", this.streamUnavailableHandler, {
         mediaTypes: [MediaType.AUDIO],
         mediaStream: appStream,
       });
@@ -1619,14 +1603,12 @@ export class BandwidthRtc {
     const { rewired, lost } = this.remoteStreams.completeRebuild();
     // A call first offered during this recovery is announced last, as new; it is neither ended nor
     // recovered for the application, which has not heard of it yet
-    const held = this.heldAnnouncements;
-    this.heldAnnouncements = new Map();
+    const { held, ended: endedDuringRecovery } = this.recoveryCallbacks.take();
     // Streams that ended while the session was being recovered, then those that did not come back
-    const ended = [...this.endedDuringRecovery, ...lost];
-    this.endedDuringRecovery = [];
-    const disconnects = this.disconnects;
+    const ended = [...endedDuringRecovery, ...lost];
+    const batch = this.recoveryCallbacks.batch();
     for (const appStream of ended) {
-      if (this.disconnects !== disconnects) {
+      if (batch.stopped) {
         return;
       }
       if (held.has(appStream.id)) {
@@ -1634,34 +1616,34 @@ export class BandwidthRtc {
         continue;
       }
       logger.info(`Call stream ${appStream.id} ended during the outage`);
-      this.callApp("onStreamUnavailable", this.streamUnavailableHandler, {
+      batch.call("onStreamUnavailable", this.streamUnavailableHandler, {
         mediaTypes: [MediaType.AUDIO],
         mediaStream: appStream,
       });
     }
-    if (this.disconnects !== disconnects) {
+    if (batch.stopped) {
       return;
     }
     // The lost streams are forgotten, so the old connection that still fed them can close
     this.releaseRetainedSubscribingPeers();
     this.reportRewiredStreams(
       rewired.filter(({ appStream }) => !held.has(appStream.id)),
-      true,
+      batch,
     );
-    if (this.disconnects !== disconnects) {
+    if (batch.stopped) {
       return;
     }
-    this.callApp("onReconnected", this.reconnectedHandler);
+    batch.call("onReconnected", this.reconnectedHandler);
     // The session is back, so an action the application makes from inside an announcement is sent
     for (const [streamId, announcement] of held) {
-      if (this.disconnects !== disconnects) {
+      if (batch.stopped) {
         return;
       }
       if (!this.remoteStreams.holdsStream(streamId)) {
         continue;
       }
       logger.debug("onStreamAvailable", streamId);
-      this.callApp("onStreamAvailable", this.streamAvailableHandler, announcement);
+      batch.call("onStreamAvailable", this.streamAvailableHandler, announcement);
     }
   }
 
@@ -1739,120 +1721,9 @@ export class BandwidthRtc {
     this.assertSocketCurrent(socketId);
     this.publishingPeerConnection = publishing;
 
-    let streamTracks: Map<MediaStream, Set<MediaStreamTrack>> = new Map();
-
-    const subscriptionOnTrackHandler = (event: RTCTrackEvent) => {
-      logger.debug("ontrack", event);
-      const track: MediaStreamTrack = event.track;
-
-      track.onmute = (event) => {
-        logger.debug("onmute", event.target);
-      };
-
-      track.onunmute = (event) => {
-        logger.debug("onunmute", event.target);
-      };
-
-      track.onended = (event) => {
-        logger.debug("onended", event.target);
-      };
-
-      for (let stream of event.streams) {
-        logger.debug("Stream");
-
-        let availableTracks = streamTracks.get(stream);
-        if (!availableTracks) {
-          availableTracks = new Set();
-          streamTracks.set(stream, availableTracks);
-        }
-        availableTracks.add(track);
-
-        stream.onremovetrack = (event) => {
-          logger.debug("onremovetrack", event);
-          let removedTrack = event.track;
-          let deleteResult = availableTracks?.delete(removedTrack);
-          if (!deleteResult) {
-            return;
-          }
-          if (availableTracks?.size !== 0) {
-            logger.debug("Waiting on tracks to end", availableTracks);
-            return;
-          }
-          // The gateway removed this call's subscribe track and re-offered, so the
-          // m-section went inactive: the stream is unavailable. Each call uses a
-          // unique stream, so clean up its entry as we fire.
-          streamTracks.delete(stream);
-          // After a recovery the application holds the original stream object, not this one
-          const appStream = this.remoteStreams.ended(stream, removedTrack);
-          if (!appStream) {
-            return;
-          }
-          if (this.activeCallStreamIds.delete(stream.id) && this.activeCallStreamIds.size === 0) {
-            this.endInCallStatsTrace(CALL_ENDED_REASON);
-          }
-          if (this.heldAnnouncements.delete(appStream.id)) {
-            logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
-            return;
-          }
-          if (this.signaling.isRecovering) {
-            // A call the application holds ended while the session is being recovered, for example
-            // one the recovery brought back and the next offer then removed: it is reported with the
-            // rest of the recovery's outcome, at its completion or at the session's terminal end
-            logger.info(`Call stream ${appStream.id} ended during the recovery`);
-            this.endedDuringRecovery.push(appStream);
-            return;
-          }
-          logger.debug("onStreamUnavailable", stream.id);
-          this.streamUnavailableHandler?.({
-            mediaTypes: [MediaType.AUDIO],
-            mediaStream: appStream,
-          });
-        };
-      }
-
-      // The gateway adds a fresh subscribe track per call and rides that call's
-      // caller identity on the same offer, keyed by track id. ontrack firing means
-      // the offer gained an active m-section — the stream is now available.
-      const stream = event.streams[0];
-      if (!stream) {
-        logger.debug("ontrack fired with no associated stream, not firing onStreamAvailable");
-        return;
-      }
-      const { isNew } = this.remoteStreams.present(stream, track, event.transceiver?.mid);
-      if (!isNew) {
-        // A stream the application already holds: its new track was rewired into that same object,
-        // and onStreamRecovered reports it once the offer is applied. No second onStreamAvailable.
-        const wasIdle = this.activeCallStreamIds.size === 0;
-        this.activeCallStreamIds.add(stream.id);
-        if (wasIdle) {
-          this.startInCallStatsTrace();
-        }
-        return;
-      }
-      const metadata = this.takeTrackMetadata(stream, track, event.transceiver?.mid);
-      const wasIdle = this.activeCallStreamIds.size === 0;
-      this.activeCallStreamIds.add(stream.id);
-      if (wasIdle) {
-        this.startInCallStatsTrace();
-      }
-      const announcement: RtcStream = {
-        mediaTypes: [MediaType.AUDIO],
-        mediaStream: stream,
-        from: metadata?.from,
-        fromType: metadata?.fromType,
-        // Gateways deployed before the field was always written leave it out when it is false
-        autoAccepted: metadata?.autoAccepted ?? false,
-        tags: metadata?.tags,
-      };
-      if (this.signaling.isRecovering) {
-        // The offer is applied and answered now; only the announcement waits for the recovery to complete
-        logger.debug("onStreamAvailable held until the recovery completes", stream.id, metadata);
-        this.heldAnnouncements.set(stream.id, announcement);
-        return;
-      }
-      logger.debug("onStreamAvailable", stream.id, metadata);
-      this.streamAvailableHandler?.(announcement);
-    };
+    // The call streams of this build's subscribing connection, each with the tracks it still has
+    const streamTracks: Map<MediaStream, Set<MediaStreamTrack>> = new Map();
+    const subscriptionOnTrackHandler = (event: RTCTrackEvent) => this.onSubscribeTrack(event, streamTracks);
     if (isRecovery) {
       this.remoteStreams.beginRebuild();
     }
@@ -1885,18 +1756,148 @@ export class BandwidthRtc {
     }
   }
 
-  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. inCompletionBatch:
-  // reported by a recovery's completion, where a throwing callback must not skip the rest of the batch.
-  private reportRewiredStreams(rewired: { appStream: MediaStream; trackIds: { [oldTrackId: string]: string } }[], inCompletionBatch = false) {
-    const disconnects = this.disconnects;
+  /**
+   * ontrack of a subscribing peer connection: a call stream is available. A stream the application
+   * already holds had its new track rewired into it (reported by onStreamRecovered once the offer is
+   * applied); a new one is announced with onStreamAvailable, or, during a recovery, held until the
+   * recovery completes. streamTracks belongs to the build that created the connection.
+   */
+  private onSubscribeTrack(event: RTCTrackEvent, streamTracks: Map<MediaStream, Set<MediaStreamTrack>>) {
+    logger.debug("ontrack", event);
+    const track: MediaStreamTrack = event.track;
+
+    track.onmute = (event) => {
+      logger.debug("onmute", event.target);
+    };
+
+    track.onunmute = (event) => {
+      logger.debug("onunmute", event.target);
+    };
+
+    track.onended = (event) => {
+      logger.debug("onended", event.target);
+    };
+
+    for (let stream of event.streams) {
+      logger.debug("Stream");
+
+      const availableTracks = streamTracks.get(stream) ?? new Set<MediaStreamTrack>();
+      streamTracks.set(stream, availableTracks);
+      availableTracks.add(track);
+
+      stream.onremovetrack = (removeEvent) => this.onSubscribeTrackRemoved(removeEvent, stream, availableTracks, streamTracks);
+    }
+
+    // The gateway adds a fresh subscribe track per call and rides that call's
+    // caller identity on the same offer, keyed by track id. ontrack firing means
+    // the offer gained an active m-section — the stream is now available.
+    const stream = event.streams[0];
+    if (!stream) {
+      logger.debug("ontrack fired with no associated stream, not firing onStreamAvailable");
+      return;
+    }
+    const { isNew } = this.remoteStreams.present(stream, track, event.transceiver?.mid);
+    if (!isNew) {
+      // A stream the application already holds: its new track was rewired into that same object,
+      // and onStreamRecovered reports it once the offer is applied. No second onStreamAvailable.
+      const wasIdle = this.activeCallStreamIds.size === 0;
+      this.activeCallStreamIds.add(stream.id);
+      if (wasIdle) {
+        this.startInCallStatsTrace();
+      }
+      return;
+    }
+    const metadata = this.takeTrackMetadata(stream, track, event.transceiver?.mid);
+    const wasIdle = this.activeCallStreamIds.size === 0;
+    this.activeCallStreamIds.add(stream.id);
+    if (wasIdle) {
+      this.startInCallStatsTrace();
+    }
+    const announcement: RtcStream = {
+      mediaTypes: [MediaType.AUDIO],
+      mediaStream: stream,
+      from: metadata?.from,
+      fromType: metadata?.fromType,
+      // Gateways deployed before the field was always written leave it out when it is false
+      autoAccepted: metadata?.autoAccepted ?? false,
+      tags: metadata?.tags,
+    };
+    if (this.signaling.isRecovering) {
+      // The offer is applied and answered now; only the announcement waits for the recovery to complete
+      logger.debug("onStreamAvailable held until the recovery completes", stream.id, metadata);
+      this.recoveryCallbacks.hold(stream.id, announcement);
+      return;
+    }
+    logger.debug("onStreamAvailable", stream.id, metadata);
+    this.streamAvailableHandler?.(announcement);
+  }
+
+  /**
+   * onremovetrack of a call stream on a subscribing peer connection. Once the stream has no track
+   * left the call has ended: onStreamUnavailable, or, during a recovery, reported with the
+   * recovery's outcome; a call whose announcement is still held is dropped instead.
+   */
+  private onSubscribeTrackRemoved(
+    event: MediaStreamTrackEvent,
+    stream: MediaStream,
+    availableTracks: Set<MediaStreamTrack>,
+    streamTracks: Map<MediaStream, Set<MediaStreamTrack>>,
+  ) {
+    logger.debug("onremovetrack", event);
+    let removedTrack = event.track;
+    let deleteResult = availableTracks.delete(removedTrack);
+    if (!deleteResult) {
+      return;
+    }
+    if (availableTracks.size !== 0) {
+      logger.debug("Waiting on tracks to end", availableTracks);
+      return;
+    }
+    // The gateway removed this call's subscribe track and re-offered, so the
+    // m-section went inactive: the stream is unavailable. Each call uses a
+    // unique stream, so clean up its entry as we fire.
+    streamTracks.delete(stream);
+    // After a recovery the application holds the original stream object, not this one
+    const appStream = this.remoteStreams.ended(stream, removedTrack);
+    if (!appStream) {
+      return;
+    }
+    if (this.activeCallStreamIds.delete(stream.id) && this.activeCallStreamIds.size === 0) {
+      this.endInCallStatsTrace(CALL_ENDED_REASON);
+    }
+    if (this.recoveryCallbacks.dropHeld(appStream.id)) {
+      logger.info(`Call stream ${appStream.id} ended before the recovery completed; it is not announced`);
+      return;
+    }
+    if (this.signaling.isRecovering) {
+      // A call the application holds ended while the session is being recovered, for example
+      // one the recovery brought back and the next offer then removed: it is reported with the
+      // rest of the recovery's outcome, at its completion or at the session's terminal end
+      logger.info(`Call stream ${appStream.id} ended during the recovery`);
+      this.recoveryCallbacks.streamEnded(appStream);
+      return;
+    }
+    logger.debug("onStreamUnavailable", stream.id);
+    this.streamUnavailableHandler?.({
+      mediaTypes: [MediaType.AUDIO],
+      mediaStream: appStream,
+    });
+  }
+
+  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. batch: reported
+  // by a recovery's completion batch, where a throwing callback must not skip the rest of the batch.
+  // Without one (a re-offer outside a recovery) the callback is called directly, and the reports
+  // still stop once the application calls disconnect() from inside one.
+  private reportRewiredStreams(rewired: { appStream: MediaStream; trackIds: { [oldTrackId: string]: string } }[], batch?: CallbackBatch) {
+    const guard = batch ?? this.recoveryCallbacks.batch();
     for (const { appStream, trackIds } of rewired) {
-      if (this.disconnects !== disconnects) {
+      if (guard.stopped) {
         return;
       }
       logger.info(`Call stream ${appStream.id} rewired to new tracks`, trackIds);
       const event = { streamId: appStream.id, mediaStream: appStream, trackIds };
-      if (inCompletionBatch) {
-        this.callApp("onStreamRecovered", this.streamRecoveredHandler, event);
+      if (batch) {
+        batch.call("onStreamRecovered", this.streamRecoveredHandler, event);
       } else {
         this.streamRecoveredHandler?.(event);
       }

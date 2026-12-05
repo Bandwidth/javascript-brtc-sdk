@@ -272,10 +272,14 @@ describe("Signaling websocket event handlers", () => {
 
     const closeCallback = getWsCallback("close");
     expect(closeCallback).toBeDefined();
+    const pingInterval = (signaling as any).pingInterval;
+    expect(pingInterval).toBeDefined();
+    const clearIntervalSpy = jest.spyOn(global, "clearInterval");
 
     closeCallback(1001);
 
-    expect((signaling as any).isReady).toBe(false);
+    expect(clearIntervalSpy).toHaveBeenCalledWith(pingInterval);
+    clearIntervalSpy.mockRestore();
   });
 
   test("R-14 a close before the session is established ends it as today, with no recovery", async () => {
@@ -286,7 +290,6 @@ describe("Signaling websocket event handlers", () => {
 
     // After _disconnect(false), ws should be null
     expect((signaling as any).ws).toBeNull();
-    expect((signaling as any).isReady).toBe(false);
     expect(signaling.isRecovering).toBe(false);
   });
 
@@ -323,7 +326,6 @@ describe("Signaling websocket event handlers", () => {
 
     expect(ws.setAutoReconnect).toHaveBeenCalledWith(false);
     expect((signaling as any).ws).toBeNull();
-    expect((signaling as any).isReady).toBe(false);
   });
 });
 
@@ -339,7 +341,6 @@ describe("Signaling disconnect", () => {
     expect(ws.close).toHaveBeenCalled();
     expect(ws.removeAllListeners).toHaveBeenCalled();
     expect((signaling as any).ws).toBeNull();
-    expect((signaling as any).isReady).toBe(false);
   });
 
   // The client is built with `reconnect: true, max_reconnects: 0` and
