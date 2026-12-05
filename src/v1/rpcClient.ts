@@ -50,7 +50,8 @@ export class RpcClient extends Client {
         delete self.queue[rpc_id];
         reject(error);
       };
-      self.queue[rpc_id] = { promise: [resolve, reject] };
+      // method is kept so failPendingCalls can name the call it fails
+      self.queue[rpc_id] = { promise: [resolve, reject], method };
       if (replyTimeout) {
         self.queue[rpc_id].timeout = setTimeout(() => fail(new RpcTimeoutError(`"${method}" reply timeout after ${replyTimeout}ms`)), replyTimeout);
       }
@@ -69,13 +70,19 @@ export class RpcClient extends Client {
     return super.emit(event, ...args);
   }
 
-  private failPendingCalls(error: Error) {
-    const queue = (this as any).queue;
+  /**
+   * Fails every call still waiting for its reply, at once: with error, or with the error errorFor
+   * gives for the call's method. Also for the owner when it closes the socket itself: close() only
+   * starts the closing handshake, and on a dead network the browser may not report the close (which
+   * fails these calls in emit above) for a long time.
+   */
+  failPendingCalls(error: Error | ((method: string) => Error)) {
+    const queue = (this as any).queue ?? {};
     for (const id of Object.keys(queue)) {
       const pending = queue[id];
       delete queue[id];
       clearTimeout(pending.timeout);
-      pending.promise[1](error);
+      pending.promise[1](typeof error === "function" ? error(pending.method) : error);
     }
   }
 }

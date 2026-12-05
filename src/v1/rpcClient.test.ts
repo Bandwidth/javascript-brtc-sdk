@@ -100,4 +100,22 @@ describe("RpcClient", () => {
     await expect(client.call("requestOutboundConnection", {})).rejects.toThrow("websocket closed before reply");
     client = undefined; // already closed by the server
   });
+
+  test("failPendingCalls fails every call still waiting at once, with the error given for its method, and its reply is then ignored", async () => {
+    let replyLater: (() => void) | undefined;
+    server = await startServer((msg, socket) => {
+      replyLater = () => socket.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { accepted: true } }));
+    });
+    client = await connect(server);
+    const waiting = client.call("answerSdp", {});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replyLater).toBeDefined();
+
+    client.failPendingCalls((method) => new Error(`Cannot call "${method}": not connected`));
+    await expect(waiting).rejects.toThrow('Cannot call "answerSdp": not connected');
+    // A reply that comes after all the same finds nothing waiting
+    replyLater!();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(Object.keys((client as any).queue)).toEqual([]);
+  });
 });
