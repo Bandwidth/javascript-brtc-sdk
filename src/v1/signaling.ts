@@ -331,11 +331,13 @@ class Signaling extends EventEmitter {
       logger.error(fatal.logMessage);
       ws.close(fatal.status);
       ws.setAutoReconnect(false);
-      setup.waiter.reject(new Error(fatal.error));
+      // One error object for both: connect() rejects with it, and the application's onError gets it
+      const error = new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+      setup.waiter.reject(error);
       // On a reconnect the connect() promise has long since resolved, so the
       // reject above goes nowhere and the application is left with a session
       // that will never come back. Surface it as an event too.
-      this.emit("fatalError", new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }));
+      this.emit("fatalError", error);
       // Disconnect without calling leave since we are not connected
       this._disconnect(false);
       return;

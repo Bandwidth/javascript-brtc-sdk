@@ -2051,6 +2051,22 @@ describe("bandwidthRtcV1 session recovery", () => {
         expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_CLOSED, terminal: true });
       },
     );
+
+    test.each([
+      ["R-51", "Unexpected server response: 403", "Invalid token"],
+      ["R-52", "Unexpected server response: 409", "Endpoint already has an active connection"],
+    ])("%s a refused upgrade (%s): connect() rejects with the one coded error onError gets, its text unchanged", async (_id, response, message) => {
+      const outcome = await connectPending();
+
+      lastClient().fail(response);
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      const error = outcome()?.error;
+      expect(error).toBe(onError.mock.calls[0][0]);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ message, code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+    });
   });
 
   describe("app actions during a recovery", () => {
