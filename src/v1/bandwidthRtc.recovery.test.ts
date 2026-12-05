@@ -2362,6 +2362,33 @@ describe("bandwidthRtcV1 session recovery", () => {
     });
   });
 
+  describe("R-140 connect() called while connected", () => {
+    test("R-140 the live session's socket is closed without a leave; a new session is set up on a fresh connect (no recovery parameter, the same device id); the old call streams are dropped with no callback and nothing reaches onError", async () => {
+      const old = lastClient();
+      const clientsBefore = mockGateway.clients.length;
+      mockGateway.subscribeTracks = [];
+
+      await connect();
+
+      expect(mockGateway.clients).toHaveLength(clientsBefore + 1);
+      expect(old.notifications).not.toContain("leave");
+      expect(old.ready).toBe(false);
+      const fresh = lastClient();
+      expect(recoverParam(fresh)).toBeNull();
+      expect(new URL(fresh.url).searchParams.get("uniqueId")).toBe(new URL(old.url).searchParams.get("uniqueId"));
+      expect(methods(fresh)[0]).toBe("setMediaPreferences");
+      expect(unavailable).not.toHaveBeenCalled();
+      expect(recovered).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+
+      // The old session's call is not presented by a later recovery of the new session
+      await loseAndRecover();
+      const recover = lastClient().calls.find((call: any) => call.method === "recoverSession");
+      expect(recover.params.subscribeStreams).toEqual([]);
+      expect(unavailable).not.toHaveBeenCalled();
+    });
+  });
+
   describe("app actions during a recovery", () => {
     test("R-60 R-61 R-63 every action made during a recovery fails at once with the recovering error and is never sent: hang-up, accept, decline, outbound request, publish; DTMF plays nothing", async () => {
       await publishLocal("local-1");
