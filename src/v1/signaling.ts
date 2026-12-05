@@ -109,8 +109,11 @@ class Signaling extends EventEmitter {
   private recoveryAttempt = 0;
   // Date.now() after which no new recovery attempt starts
   private recoveryDeadline = 0;
-  // The pause before the next attempt, or the end of the window while an attempt's socket opens
-  private recoveryTimer?: ReturnType<typeof setTimeout>;
+  // The pause after a failed recovery attempt, before the next one starts
+  private attemptPauseTimer?: ReturnType<typeof setTimeout>;
+  // The end of the recovery window while an attempt's socket is opening: a socket still not open
+  // then is abandoned
+  private recoveryWindowTimer?: ReturnType<typeof setTimeout>;
   // disconnect() was called while reconnecting: send a leave once the session is back
   private leaveRequested = false;
   // Counts disconnect() calls; a later connect() does not undo one, unlike the state
@@ -507,10 +510,7 @@ class Signaling extends EventEmitter {
     // application's disconnect() by the state it reads when such a rejection reaches it (see
     // BandwidthRtc.lostToRecovery), and rejections arrive only after this turn.
     this.closeSocket();
-    if (this.recoveryTimer) {
-      clearTimeout(this.recoveryTimer);
-      this.recoveryTimer = undefined;
-    }
+    this.clearRecoveryTimers();
     switch (this.state) {
       case "connected": {
         const windowMs = this.rtcOptions?.recoveryWindowMs ?? DEFAULT_RECOVERY_WINDOW_MS;
@@ -539,8 +539,8 @@ class Signaling extends EventEmitter {
           return;
         }
         const intervalMs = this.rtcOptions?.recoveryAttemptIntervalMs ?? DEFAULT_RECOVERY_ATTEMPT_INTERVAL_MS;
-        this.recoveryTimer = setTimeout(() => {
-          this.recoveryTimer = undefined;
+        this.attemptPauseTimer = setTimeout(() => {
+          this.attemptPauseTimer = undefined;
           // The window bounds when a new attempt may start
           if (Date.now() < this.recoveryDeadline) {
             this.startRecoveryAttempt();
@@ -560,19 +560,18 @@ class Signaling extends EventEmitter {
     const attempt = this.recoveryAttempt;
     logger.info(`Recovery attempt ${attempt}`);
     const ws = this.openSocket(attempt);
-    // While this attempt runs no pause is pending, so the same timer slot watches the window: a
-    // socket still not open when the window ends is abandoned, so a hung handshake cannot hold the
+    // A socket still not open when the window ends is abandoned, so a hung handshake cannot hold the
     // terminal error back. Once the socket is open the attempt is never cut short.
-    this.recoveryTimer = setTimeout(() => {
-      this.recoveryTimer = undefined;
+    this.recoveryWindowTimer = setTimeout(() => {
+      this.recoveryWindowTimer = undefined;
       if (this.ws === ws) {
         this.connectionLost(`attempt ${attempt} had not connected when the recovery window ended`, true);
       }
     }, this.recoveryDeadline - Date.now());
     ws.on("open", async () => {
-      if (this.recoveryTimer) {
-        clearTimeout(this.recoveryTimer);
-        this.recoveryTimer = undefined;
+      if (this.recoveryWindowTimer) {
+        clearTimeout(this.recoveryWindowTimer);
+        this.recoveryWindowTimer = undefined;
       }
       // autoAccept is the value this session's setMediaPreferences carried, so the gateway reads the
       // same value whichever request it gets; an older gateway ignores it.
@@ -801,10 +800,7 @@ class Signaling extends EventEmitter {
       }
     }
     this.closeSocket();
-    if (this.recoveryTimer) {
-      clearTimeout(this.recoveryTimer);
-      this.recoveryTimer = undefined;
-    }
+    this.clearRecoveryTimers();
     this.clearSetupRetryTimer();
     this.state = "idle";
     this.leaveRequested = false;
@@ -887,6 +883,18 @@ class Signaling extends EventEmitter {
       return Promise.reject(new BandwidthRtcError(`Cannot call "${method}": not connected`));
     }
     return this.ws.call(method, params);
+  }
+
+  // Stops the pause before the next recovery attempt, and the window's watch on an attempt's socket
+  private clearRecoveryTimers() {
+    if (this.attemptPauseTimer) {
+      clearTimeout(this.attemptPauseTimer);
+      this.attemptPauseTimer = undefined;
+    }
+    if (this.recoveryWindowTimer) {
+      clearTimeout(this.recoveryWindowTimer);
+      this.recoveryWindowTimer = undefined;
+    }
   }
 
   private clearSetupRetryTimer() {
