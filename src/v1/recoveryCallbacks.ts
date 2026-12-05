@@ -53,6 +53,11 @@ export class CallbackBatch {
  *   fails, the recovery fails or the application disconnects: the application never heard of it.
  * - A call the application holds that ended while the session is being recovered (streamEnded): its
  *   onStreamUnavailable comes with the recovery's outcome, the completion batch or the terminal end.
+ * - The rebuild could not re-publish a published stream (holdError): the application is told once the
+ *   recovery completes, at the end of the completion batch, after onReconnected (the session is back,
+ *   then this stream could not be restored). It is dropped if the attempt fails (the next one
+ *   re-publishes again), the recovery ends for good (only the terminal error is reported) or the
+ *   application disconnects.
  *
  * disconnectCount reads how many times the application has called disconnect(); a batch stops when it
  * changes.
@@ -61,6 +66,8 @@ export class RecoveryCallbacks {
   // Held announcements, keyed by stream id, in arrival order
   private held: Map<string, RtcStream> = new Map();
   private ended: MediaStream[] = [];
+  // The rebuild's re-publish failure, for the end of the completion batch
+  private error?: Error;
 
   constructor(private readonly disconnectCount: () => number) {}
 
@@ -86,11 +93,22 @@ export class RecoveryCallbacks {
     this.ended.push(appStream);
   }
 
+  /** Holds the error of a re-publish the rebuild could not make, for the end of the completion batch. */
+  holdError(error: Error) {
+    this.error = error;
+  }
+
+  /** Drops a held re-publish error: the attempt it came in failed. */
+  dropError() {
+    this.error = undefined;
+  }
+
   /** Takes what is waiting, for the recovery's outcome to deliver, and starts over empty. */
-  take(): { held: Map<string, RtcStream>; ended: MediaStream[] } {
-    const waiting = { held: this.held, ended: this.ended };
+  take(): { held: Map<string, RtcStream>; ended: MediaStream[]; error?: Error } {
+    const waiting = { held: this.held, ended: this.ended, error: this.error };
     this.held = new Map();
     this.ended = [];
+    this.error = undefined;
     return waiting;
   }
 
@@ -98,6 +116,7 @@ export class RecoveryCallbacks {
   clear() {
     this.held.clear();
     this.ended = [];
+    this.error = undefined;
   }
 
   /** Starts a batch of callbacks, which stops once the application calls disconnect(). */

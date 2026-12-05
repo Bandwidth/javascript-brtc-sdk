@@ -2119,7 +2119,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(unavailable.mock.invocationCallOrder[0]).toBeLessThan(onError.mock.invocationCallOrder[0]);
     });
 
-    test("R-139 (d) REPUBLISH_FAILED, not terminal: a published stream not offered again after a recovery: onError once, and the session stays up", async () => {
+    test("R-139 (d) REPUBLISH_FAILED, not terminal: a published stream not offered again after a recovery: onError once, after onReconnected, and the session stays up", async () => {
       const reconnected = jest.fn();
       brtc.onReconnected(reconnected);
       await publishLocal("local-1");
@@ -2132,7 +2132,25 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(onError).toHaveBeenCalledTimes(1);
       expect(onError.mock.calls[0][0]).toMatchObject({ code: BandwidthRtcErrorCode.REPUBLISH_FAILED, terminal: false });
       expect(reconnected).toHaveBeenCalledTimes(1);
+      expect(reconnected.mock.invocationCallOrder[0]).toBeLessThan(onError.mock.invocationCallOrder[0]);
       expect((brtc as any).signaling.isRecovering).toBe(false);
+    });
+
+    test("R-139 (d) a re-publish that failed in a recovery that then ends for good: the held error is dropped, and only the terminal error is reported", async () => {
+      await publishLocal("local-1");
+      // The new peers do not connect: the rebuild's re-publish gives up waiting for its publishing connection
+      mockGateway.peerState = "connecting";
+      await loseAndRecover();
+      await jest.advanceTimersByTimeAsync(11_000);
+      expect(onError).not.toHaveBeenCalled();
+
+      lastClient().drop(1006);
+      // The rebuild failed: the next attempt starts after the pause between attempts
+      await jest.advanceTimersByTimeAsync(P);
+      await failEveryAttempt();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0]).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_LOST, terminal: true });
     });
 
     test("R-139 (f) the setup request is answered with an error: connect() rejects with one CONNECT_FAILED terminal error, the same object onError gets", async () => {
