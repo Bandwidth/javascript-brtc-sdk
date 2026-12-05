@@ -2,9 +2,11 @@ import logger from "../logging";
 import { RtcStream } from "../types";
 
 /**
- * Calls an application callback, if it set one. A callback that throws must not stop the SDK's work
- * around it (starting the recovery, the rest of a recovery's completion batch, or the rest of the
- * session's terminal end), so the error is logged and the call returns normally.
+ * Calls an application callback, if it set one. Every application callback is called through here.
+ * A callback that throws must not stop the SDK's work around it (applying an offer, the other streams
+ * of the same offer, the rest of a recovery's batch, the session's terminal end), and its error must
+ * not escape into the browser's event or timer that called it, so it is logged at error level and the
+ * call returns normally.
  */
 export function callApp<A extends unknown[]>(name: string, callback: ((...args: A) => void) | undefined, ...args: A) {
   if (!callback) {

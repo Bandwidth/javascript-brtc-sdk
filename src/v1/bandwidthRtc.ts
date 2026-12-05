@@ -6,6 +6,7 @@ import { Mutex } from "async-mutex";
 import AudioLevelDetector from "../audioLevelDetector";
 import logger, { LogLevel } from "../logging";
 import {
+  AudioLevel,
   AudioLevelChangeHandler,
   BandwidthRtcError,
   BandwidthRtcErrorCode,
@@ -511,7 +512,7 @@ export class BandwidthRtc {
       audioLevelDetector = new AudioLevelDetector({
         mediaStream: mediaStream,
       });
-      audioLevelDetector.on("audioLevelChange", audioLevelChangeHandler);
+      audioLevelDetector.on("audioLevelChange", (audioLevel: AudioLevel) => callApp("audioLevelChangeHandler", audioLevelChangeHandler, audioLevel));
     }
 
     // The connection may be lost while this publish waits for the microphone, the publish lock or its
@@ -1390,9 +1391,7 @@ export class BandwidthRtc {
   }
 
   private async handleReady(readyMetadata: ReadyMetadata): Promise<void> {
-    if (this.readyHandler) {
-      this.readyHandler(readyMetadata);
-    }
+    callApp("onReady", this.readyHandler, readyMetadata);
   }
 
   // Routes a gateway sdpOffer notification by peerType: "publish" is a gateway-initiated ICE
@@ -1829,7 +1828,7 @@ export class BandwidthRtc {
       return;
     }
     logger.debug("onStreamAvailable", stream.id, metadata);
-    this.streamAvailableHandler?.(announcement);
+    callApp("onStreamAvailable", this.streamAvailableHandler, announcement);
   }
 
   /**
@@ -1878,16 +1877,16 @@ export class BandwidthRtc {
       return;
     }
     logger.debug("onStreamUnavailable", stream.id);
-    this.streamUnavailableHandler?.({
+    callApp("onStreamUnavailable", this.streamUnavailableHandler, {
       mediaTypes: [MediaType.AUDIO],
       mediaStream: appStream,
     });
   }
 
-  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. batch: reported
-  // by a recovery's completion batch, where a throwing callback must not skip the rest of the batch.
-  // Without one (a re-offer outside a recovery) the callback is called directly, and the reports
-  // still stop once the application calls disconnect() from inside one.
+  // onStreamRecovered for each stream whose tracks the facade swapped, once per swap. batch: the
+  // recovery's completion batch these reports belong to; without one (a re-offer outside a recovery)
+  // they are a batch of their own. Either way a throwing callback does not skip the other streams, and
+  // the reports stop once the application calls disconnect() from inside one.
   private reportRewiredStreams(rewired: { appStream: MediaStream; trackIds: { [oldTrackId: string]: string } }[], batch?: CallbackBatch) {
     const guard = batch ?? this.recoveryCallbacks.batch();
     for (const { appStream, trackIds } of rewired) {
@@ -1896,11 +1895,7 @@ export class BandwidthRtc {
       }
       logger.info(`Call stream ${appStream.id} rewired to new tracks`, trackIds);
       const event = { streamId: appStream.id, mediaStream: appStream, trackIds };
-      if (batch) {
-        batch.call("onStreamRecovered", this.streamRecoveredHandler, event);
-      } else {
-        this.streamRecoveredHandler?.(event);
-      }
+      guard.call("onStreamRecovered", this.streamRecoveredHandler, event);
     }
   }
 
@@ -2321,7 +2316,7 @@ export class BandwidthRtc {
         // an empty tone when the queue drains; only the former is a tone being "sent".
         dtmfSender.addEventListener?.("tonechange", (event: RTCDTMFToneChangeEvent) => {
           if (event.tone) {
-            this.dtmfSentHandler?.({ tone: event.tone, streamId: mediaStream.id });
+            callApp("onDtmfSent", this.dtmfSentHandler, { tone: event.tone, streamId: mediaStream.id });
           }
         });
       }

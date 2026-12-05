@@ -124,7 +124,8 @@ jest.mock("./rpcClient", () => {
 import { BandwidthRtc } from "./bandwidthRtc";
 import { DEFAULT_RECOVERY_WINDOW_MS } from "./signaling";
 import WrapperBandwidthRtc from "../bandwidthRtc";
-import { BandwidthRtcError, BandwidthRtcErrorCode, EndpointType } from "../types";
+import { AudioLevel, BandwidthRtcError, BandwidthRtcErrorCode, EndpointType } from "../types";
+import { MockAudioContext } from "../mocks";
 import logger from "../logging";
 
 class FakeMediaStream {
@@ -207,7 +208,7 @@ class FakePeerConnection {
     const transceiver = {
       track,
       streams: init.streams,
-      sender: { dtmf: { canInsertDTMF: true, insertDTMF: jest.fn() }, track },
+      sender: { dtmf: { canInsertDTMF: true, insertDTMF: jest.fn(), addEventListener: jest.fn() }, track },
       setCodecPreferences() {},
       stop() {},
     };
@@ -1906,6 +1907,124 @@ describe("bandwidthRtcV1 session recovery", () => {
       await jest.advanceTimersByTimeAsync(W);
 
       expect(counts()).toEqual([0, 0]);
+    });
+  });
+
+  // Every application callback is called through the SDK's guard: one that throws is logged at error level,
+  // its error does not escape into the browser's event or timer that called it, and the SDK finishes its work
+  describe("an application callback that throws, outside a recovery (R-132)", () => {
+    const threw = (name: string) => expect(logger.error).toHaveBeenCalledWith(`The application's ${name} callback threw`, expect.any(Error));
+
+    test("R-132 a throwing onStreamAvailable for a new call is logged; the offer is still answered and its other new call announced", async () => {
+      available.mockImplementation((event: any) => {
+        if (event.mediaStream.id === "call-2") {
+          throw new Error("application bug");
+        }
+      });
+      const answers = () => methods(lastClient()).filter((m: string) => m === "answerSdp").length;
+      const answered = answers();
+
+      await reoffer([
+        { streamId: "call-2", trackId: "t-2", mid: "2" },
+        { streamId: "call-3", trackId: "t-3", mid: "3" },
+      ]);
+
+      expect(available.mock.calls.map(([event]) => event.mediaStream.id)).toEqual(["call-1", "call-2", "call-3"]);
+      expect(answers()).toBe(answered + 1);
+      threw("onStreamAvailable");
+    });
+
+    test("R-132 a throwing onStreamUnavailable when a call ends is logged, and does not escape into the browser's removetrack event", async () => {
+      unavailable.mockImplementation(() => {
+        throw new Error("application bug");
+      });
+      const [, subscribing] = currentPeers();
+
+      expect(() => subscribing.endCall("call-1")).not.toThrow();
+
+      expect(unavailable.mock.calls.map(([event]) => event.mediaStream.id)).toEqual(["call-1"]);
+      threw("onStreamUnavailable");
+    });
+
+    test("R-132 a throwing onStreamRecovered after a re-offer is logged; the other stream still gets its callback, and the offer's revision is recorded", async () => {
+      await connectInTwoCalls();
+      recovered.mockImplementation(() => {
+        throw new Error("application bug");
+      });
+
+      await reoffer([
+        { streamId: "call-1", trackId: "a-2", mid: "1" },
+        { streamId: "call-2", trackId: "b-2", mid: "2" },
+      ]);
+      const recoveredStreams = recovered.mock.calls.map(([event]) => event.streamId);
+
+      // The same revision again is dropped, so it was recorded although a callback threw
+      mockGateway.reofferTracks = [{ streamId: "call-3", trackId: "c-1", mid: "3" }];
+      lastClient().emit("sdpOffer", { sdpOffer: "v=0 subscribe-reoffer", sdpRevision: revision });
+      await flush();
+
+      // Both outcomes in one assertion, so a failure shows each of them
+      expect({ recoveredStreams, announcedStreams: available.mock.calls.map(([event]) => event.mediaStream.id) }).toEqual({
+        recoveredStreams: ["call-1", "call-2"],
+        announcedStreams: ["call-1", "call-2"],
+      });
+      threw("onStreamRecovered");
+    });
+
+    test("R-132 a throwing onReady is logged, and connect() still resolves", async () => {
+      brtc.disconnect();
+      onReady.mockClear();
+      onReady.mockImplementation(() => {
+        throw new Error("application bug");
+      });
+
+      await connect();
+
+      expect(onReady).toHaveBeenCalledTimes(1);
+      threw("onReady");
+    });
+
+    test("R-132 a throwing onDtmfSent is logged, and does not escape into the browser's tonechange event", async () => {
+      const dtmfSent = jest.fn(() => {
+        throw new Error("application bug");
+      });
+      brtc.onDtmfSent(dtmfSent);
+      await publishLocal("local-1");
+      const [publishing] = currentPeers();
+      const [eventName, onToneChange] = publishing.transceivers[0].sender.dtmf.addEventListener.mock.calls[0];
+      expect(eventName).toBe("tonechange");
+
+      expect(() => onToneChange({ tone: "5" })).not.toThrow();
+
+      expect(dtmfSent).toHaveBeenCalledWith({ tone: "5", streamId: "local-1" });
+      threw("onDtmfSent");
+    });
+
+    test("R-132 a throwing audio level handler is logged, and does not escape into the level detector", async () => {
+      // An AudioContext the detector can be built and stopped with; no sample is taken, as no time passes
+      class TestAudioContext extends MockAudioContext {
+        close() {
+          return Promise.resolve();
+        }
+      }
+      const realAudioContext = (global as any).AudioContext;
+      (global as any).AudioContext = TestAudioContext;
+      try {
+        const onLevel = jest.fn(() => {
+          throw new Error("application bug");
+        });
+        const local = new FakeMediaStream("local-1", [localTrack("mic-local-1")]);
+        await brtc.publish(local as any, onLevel);
+        const detector = (brtc as any).publishedStreams.get("local-1").audioLevelDetector;
+
+        expect(() => detector.emit("audioLevelChange", AudioLevel.HIGH)).not.toThrow();
+
+        expect(onLevel).toHaveBeenCalledWith(AudioLevel.HIGH);
+        threw("audioLevelChangeHandler");
+        brtc.disconnect();
+      } finally {
+        (global as any).AudioContext = realAudioContext;
+      }
     });
   });
 
