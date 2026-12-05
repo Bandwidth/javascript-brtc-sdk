@@ -107,6 +107,8 @@ bandwidthRtc.sendDtmf("5", undefined, 200, 100); // 200ms tone, 100ms gap
 
 ## Event Listeners
 
+If one of your callbacks (any `on...` listener, including `onDtmfSent`, or the audio level handler given to `publish`) throws, the SDK logs the error and carries on with its own work. The error no longer shows as an uncaught error on the page.
+
 ### onStreamAvailable
 
 - Description: called when a media stream is available to attach to the UI. This will be called for every independent stream presented to the Participant, meaning that if a new remote Participant is added to a subscribed Session a new stream will be made available to the browser, and will need to be presented to the UI for consumption by the user.
