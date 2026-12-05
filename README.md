@@ -162,7 +162,7 @@ bandwidthRtc.onReconnected(() => hideBanner());
 
 ### onError
 
-- Description: called with a `BandwidthRtcError` when something goes wrong that the application should know about. **(Provisional: the `terminal` and `code` names below await confirmation.)**
+- Description: called with a `BandwidthRtcError` when something goes wrong that the application should know about. When `connect()` fails for a reason reported here, it rejects with this same error object.
   - `error.terminal` is `true` when the session has ended and the SDK will not reconnect; call `connect()` to start again. Call streams have already been reported on `onStreamUnavailable`. It is `false` when the session is still up.
   - `error.code` says what happened:
     - `CONNECTION_LOST` (terminal): the connection was lost and could not be re-established.
