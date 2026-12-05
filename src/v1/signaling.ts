@@ -331,11 +331,13 @@ class Signaling extends EventEmitter {
       logger.error(fatal.logMessage);
       ws.close(fatal.status);
       ws.setAutoReconnect(false);
-      setup.waiter.reject(new Error(fatal.error));
+      // One error object for both: connect() rejects with it, and the application's onError gets it
+      const error = new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+      setup.waiter.reject(error);
       // On a reconnect the connect() promise has long since resolved, so the
       // reject above goes nowhere and the application is left with a session
       // that will never come back. Surface it as an event too.
-      this.emit("fatalError", new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }));
+      this.emit("fatalError", error);
       // Disconnect without calling leave since we are not connected
       this._disconnect(false);
       return;
@@ -751,6 +753,11 @@ class Signaling extends EventEmitter {
   private endSession(error: Error) {
     const notify = !this.leaveRequested;
     logger.error(error.message);
+    // A connect() still waiting for the gateway's first ready (the setup was answered, then the
+    // gateway closed the session for good) rejects with the same error the application gets on onError
+    const connectWaiter = this.connectWaiter;
+    this.connectWaiter = undefined;
+    connectWaiter?.reject(error);
     this.settleSessionWaiters(error);
     this.state = "ending";
     const socket = this.socketGeneration;

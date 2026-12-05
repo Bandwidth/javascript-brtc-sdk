@@ -2028,6 +2028,51 @@ describe("bandwidthRtcV1 session recovery", () => {
     });
   });
 
+  // connect() settles once, with the same object onError gets, whatever ends the session before it resolves
+  describe("connect() and onError get one error object", () => {
+    // Starts a new session's connect() and records how it settles, without awaiting it
+    async function connectPending() {
+      brtc.disconnect();
+      onError.mockClear();
+      let outcome: { value?: any; error?: any } | undefined;
+      settled(brtc.connect({ endpointToken: "t" })).then((result) => (outcome = result));
+      await flush();
+      return () => outcome;
+    }
+
+    test.each([4401, 4409])(
+      "R-71 a reserved close (%d) after the setup is answered and before the first ready: connect() rejects with the terminal error onError gets",
+      async (code) => {
+        const outcome = await connectPending();
+        lastClient().open();
+        await flush();
+
+        lastClient().drop(code);
+        await flush();
+
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(outcome()?.error).toBe(onError.mock.calls[0][0]);
+        expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_CLOSED, terminal: true });
+      },
+    );
+
+    test.each([
+      ["R-51", "Unexpected server response: 403", "Invalid token"],
+      ["R-52", "Unexpected server response: 409", "Endpoint already has an active connection"],
+    ])("%s a refused upgrade (%s): connect() rejects with the one coded error onError gets, its text unchanged", async (_id, response, message) => {
+      const outcome = await connectPending();
+
+      lastClient().fail(response);
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      const error = outcome()?.error;
+      expect(error).toBe(onError.mock.calls[0][0]);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ message, code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+    });
+  });
+
   describe("app actions during a recovery", () => {
     test("R-60 R-61 R-63 every action made during a recovery fails at once with the recovering error and is never sent: hang-up, accept, decline, outbound request, publish; DTMF plays nothing", async () => {
       await publishLocal("local-1");
