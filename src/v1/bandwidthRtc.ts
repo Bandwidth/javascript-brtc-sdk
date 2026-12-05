@@ -279,6 +279,7 @@ export class BandwidthRtc {
     // attempt is forgotten first, so the list presents only the streams the application holds.
     this.signaling.setRecoverSessionParams(() => {
       this.dropUnannouncedStreams();
+      this.recoveryCallbacks.dropError();
       return this.recoverSessionParams();
     });
 
@@ -1569,7 +1570,16 @@ export class BandwidthRtc {
         this.signaling.reportConnectionLost(`rebuilding the peer connections failed: ${err}`);
         return;
       }
-      throw err;
+      // The setup was answered, but its offers could not be applied or answered, with no loss and no
+      // close: the session cannot be used. It ends here, with one error for connect() and onError.
+      // (This runs as a signaling event listener, so a rethrow would reach nobody.)
+      logger.error("Building the peer connections from the setup answer failed", err);
+      this.stopHeartbeatWatchdogs();
+      this.closePeer(this.publishingPeerConnection);
+      this.closePeer(this.subscribingPeerConnection);
+      this.publishingPeerConnection = undefined;
+      this.subscribingPeerConnection = undefined;
+      this.signaling.setupFailed((err as any)?.message ?? `${err}`);
     } finally {
       this.buildingPeers = false;
       installed();
@@ -1602,7 +1612,7 @@ export class BandwidthRtc {
     const { rewired, lost } = this.remoteStreams.completeRebuild();
     // A call first offered during this recovery is announced last, as new; it is neither ended nor
     // recovered for the application, which has not heard of it yet
-    const { held, ended: endedDuringRecovery } = this.recoveryCallbacks.take();
+    const { held, ended: endedDuringRecovery, error: republishError } = this.recoveryCallbacks.take();
     // Streams that ended while the session was being recovered, then those that did not come back
     const ended = [...endedDuringRecovery, ...lost];
     const batch = this.recoveryCallbacks.batch();
@@ -1643,6 +1653,10 @@ export class BandwidthRtc {
       }
       logger.debug("onStreamAvailable", streamId);
       batch.call("onStreamAvailable", this.streamAvailableHandler, announcement);
+    }
+    // Last, a stream the rebuild could not re-publish: the session is back, and this stream was not restored
+    if (republishError && !batch.stopped) {
+      this.handleError(republishError);
     }
   }
 
@@ -1992,7 +2006,12 @@ export class BandwidthRtc {
       });
       // Before anything was attached (the publish peer never connected) no stream was re-published
       this.settlePublishesAwaitingRecovery(error, failedIds.size > 0 ? failedIds : undefined);
-      this.handleError(error);
+      if (this.signaling.isRebuilding) {
+        // The application hears of it at the end of the recovery's completion batch, after onReconnected
+        this.recoveryCallbacks.holdError(error);
+      } else {
+        this.handleError(error);
+      }
     }
   }
 

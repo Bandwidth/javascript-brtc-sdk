@@ -455,6 +455,25 @@ class Signaling extends EventEmitter {
     this.socketLost(this.ws, reason);
   }
 
+  /**
+   * The session could not be set up on the socket whose setup was answered: its peer connections
+   * could not be built from the answer's offers, with no loss and no close. connect() rejects with one
+   * terminal CONNECT_FAILED error, which onError gets too. The gateway has a session for this device,
+   * so it is ended with a leave, which releases the endpoint at once. Nothing is retried.
+   */
+  setupFailed(reason: string) {
+    if (this.state !== "connected" || !this.ws) {
+      return;
+    }
+    const error = new BandwidthRtcError(`Session setup failed: ${reason}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+    logger.error(error.message);
+    const connectWaiter = this.connectWaiter;
+    this.connectWaiter = undefined;
+    connectWaiter?.reject(error);
+    this.emit("fatalError", error);
+    this._disconnect(true);
+  }
+
   /** The recovered session's peer connections are both connected: the recovery is complete. */
   recoveryComplete() {
     if (this.state !== "rebuilding") {

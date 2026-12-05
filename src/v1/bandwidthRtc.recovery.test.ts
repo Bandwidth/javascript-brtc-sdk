@@ -11,6 +11,9 @@ const mockGateway = {
   // Call streams a later subscribe re-offer ("v=0 subscribe-reoffer") delivers; reuse delivers the
   // connection's existing track object again, as a duplicate
   reofferTracks: [] as FakeTrackSpec[],
+  // Call streams a later subscribe re-offer takes away: their m-section goes inactive, so the browser
+  // removes their tracks. Like a browser applying a remote description, removals come before new tracks.
+  reofferRemoves: [] as string[],
   recoverResult: { recovered: true } as any,
   // When set, recoverSession is answered with this JSON-RPC error instead
   recoverError: undefined as any,
@@ -23,6 +26,8 @@ const mockGateway = {
   failSubscribeOffer: false,
   // offerSdp from the SDK is refused
   failOfferSdp: false,
+  // setMediaPreferences (the setup request) is answered with an error
+  failSetup: false,
   // Calls left unanswered until their socket goes away: a method, or "answerSdp:<peerType>"
   unanswered: new Set<string>(),
   // Calls answered only when the test releases them: a method, or "answerSdp:<peerType>"
@@ -82,7 +87,7 @@ jest.mock("./rpcClient", () => {
         subscribeSdpOffer: { sdpOffer: "v=0 subscribe-offer", ...mockGateway.answerOfferDetails },
       };
       if (method === "setMediaPreferences") {
-        return Promise.resolve(offers);
+        return mockGateway.failSetup ? Promise.reject({ code: -32000, message: "setup refused" }) : Promise.resolve(offers);
       }
       if (method === "recoverSession") {
         return mockGateway.recoverError ? Promise.reject(mockGateway.recoverError) : Promise.resolve({ ...offers, ...mockGateway.recoverResult });
@@ -179,6 +184,11 @@ class FakePeerConnection {
   async setRemoteDescription(description: { type: string; sdp: string }) {
     if (description.sdp === "v=0 subscribe-offer" && mockGateway.failSubscribeOffer) {
       throw new Error("Failed to set remote offer sdp");
+    }
+    if (description.sdp === "v=0 subscribe-reoffer") {
+      for (const streamId of mockGateway.reofferRemoves) {
+        this.endCall(streamId);
+      }
     }
     const specs =
       description.sdp === "v=0 subscribe-offer" ? mockGateway.subscribeTracks : description.sdp === "v=0 subscribe-reoffer" ? mockGateway.reofferTracks : [];
@@ -324,12 +334,14 @@ describe("bandwidthRtcV1 session recovery", () => {
     mockGateway.clients.length = 0;
     mockGateway.subscribeTracks = [{ streamId: "call-1", trackId: "track-old", mid: "1" }];
     mockGateway.reofferTracks = [];
+    mockGateway.reofferRemoves = [];
     mockGateway.recoverResult = { recovered: true };
     mockGateway.recoverError = undefined;
     mockGateway.answerOfferDetails = {};
     mockGateway.peerState = "connected";
     mockGateway.failSubscribeOffer = false;
     mockGateway.failOfferSdp = false;
+    mockGateway.failSetup = false;
     mockGateway.unanswered.clear();
     mockGateway.held.clear();
     mockGateway.releases.length = 0;
@@ -1913,9 +1925,10 @@ describe("bandwidthRtcV1 session recovery", () => {
   // Every application callback is called through the SDK's guard: one that throws is logged at error level,
   // its error does not escape into the browser's event or timer that called it, and the SDK finishes its work
   describe("an application callback that throws, outside a recovery (R-132)", () => {
+    const ids = (mock: jest.Mock) => mock.mock.calls.map(([event]) => event.mediaStream.id);
     const threw = (name: string) => expect(logger.error).toHaveBeenCalledWith(`The application's ${name} callback threw`, expect.any(Error));
 
-    test("R-132 a throwing onStreamAvailable for a new call is logged; the offer is still answered and its other new call announced", async () => {
+    test("R-132 (f) a throwing onStreamAvailable for a new call is logged; the offer is still answered and its other new call announced", async () => {
       available.mockImplementation((event: any) => {
         if (event.mediaStream.id === "call-2") {
           throw new Error("application bug");
@@ -1934,7 +1947,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       threw("onStreamAvailable");
     });
 
-    test("R-132 a throwing onStreamUnavailable when a call ends is logged, and does not escape into the browser's removetrack event", async () => {
+    test("R-132 (f) a throwing onStreamUnavailable when a call ends is logged, and does not escape into the browser's removetrack event", async () => {
       unavailable.mockImplementation(() => {
         throw new Error("application bug");
       });
@@ -1946,7 +1959,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       threw("onStreamUnavailable");
     });
 
-    test("R-132 a throwing onStreamRecovered after a re-offer is logged; the other stream still gets its callback, and the offer's revision is recorded", async () => {
+    test("R-132 (f) a throwing onStreamRecovered after a re-offer is logged; the other stream still gets its callback, and the offer's revision is recorded", async () => {
       await connectInTwoCalls();
       recovered.mockImplementation(() => {
         throw new Error("application bug");
@@ -1971,7 +1984,24 @@ describe("bandwidthRtcV1 session recovery", () => {
       threw("onStreamRecovered");
     });
 
-    test("R-132 a throwing onReady is logged, and connect() still resolves", async () => {
+    test("R-132 (h) a throwing onError at the session's terminal end is logged, raises no second error, and the end is torn down", async () => {
+      onError.mockImplementation(() => {
+        throw new Error("application bug");
+      });
+
+      expect(() => lastClient().drop(4409)).not.toThrow();
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(logger.error).toHaveBeenCalledWith("onError handler threw", expect.any(Error));
+      expect(ids(unavailable)).toEqual(["call-1"]);
+      expect((brtc as any).signaling.isRecovering).toBe(false);
+      // The session is over: a new connect() sets a new one up
+      await connect();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    test("R-132 (g) a throwing onReady is logged, and connect() still resolves", async () => {
       brtc.disconnect();
       onReady.mockClear();
       onReady.mockImplementation(() => {
@@ -1984,7 +2014,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       threw("onReady");
     });
 
-    test("R-132 a throwing onDtmfSent is logged, and does not escape into the browser's tonechange event", async () => {
+    test("R-132 (i) a throwing onDtmfSent is logged, and does not escape into the browser's tonechange event", async () => {
       const dtmfSent = jest.fn(() => {
         throw new Error("application bug");
       });
@@ -2000,7 +2030,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       threw("onDtmfSent");
     });
 
-    test("R-132 a throwing audio level handler is logged, and does not escape into the level detector", async () => {
+    test("R-132 (i) a throwing audio level handler is logged, and does not escape into the level detector", async () => {
       // An AudioContext the detector can be built and stopped with; no sample is taken, as no time passes
       class TestAudioContext extends MockAudioContext {
         close() {
@@ -2029,7 +2059,7 @@ describe("bandwidthRtcV1 session recovery", () => {
   });
 
   // connect() settles once, with the same object onError gets, whatever ends the session before it resolves
-  describe("connect() and onError get one error object", () => {
+  describe("R-139 the four error codes, and a failed connect() by moment: connect() and onError get one error object", () => {
     // Starts a new session's connect() and records how it settles, without awaiting it
     async function connectPending() {
       brtc.disconnect();
@@ -2040,8 +2070,143 @@ describe("bandwidthRtcV1 session recovery", () => {
       return () => outcome;
     }
 
+    // connect() fails before the setup is answered, by moment; every one of them is CONNECT_FAILED
+    async function failBeforeSetupAnswer(moment: string) {
+      if (moment === "refused upgrade") {
+        lastClient().fail("Unexpected server response: 403");
+      } else if (moment === "setup answered with an error") {
+        mockGateway.failSetup = true;
+        lastClient().open();
+      } else if (moment === "closed before the setup answer") {
+        lastClient().drop(1011);
+      } else {
+        lastClient().fail("network down");
+        await jest.advanceTimersByTimeAsync(W);
+      }
+      await flush();
+    }
+
+    test.each(["refused upgrade", "setup answered with an error", "closed before the setup answer", "retries run out"])(
+      "R-139 (a) CONNECT_FAILED, terminal: connect() fails before the setup is answered (%s); connect() and onError get one error, and nothing else is reported",
+      async (moment) => {
+        onReady.mockClear();
+        available.mockClear();
+        const reconnecting = jest.fn();
+        brtc.onReconnecting(reconnecting);
+        const outcome = await connectPending();
+
+        await failBeforeSetupAnswer(moment);
+
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(outcome()?.error).toBe(onError.mock.calls[0][0]);
+        expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+        expect([onReady.mock.calls.length, available.mock.calls.length, reconnecting.mock.calls.length]).toEqual([0, 0, 0]);
+        expect(mockGateway.clients.filter((client) => recoverParam(client) !== null)).toHaveLength(0);
+      },
+    );
+
+    test("R-139 (b) CONNECTION_LOST, terminal: a loss not recovered within the window: onError once, after onStreamUnavailable", async () => {
+      lastClient().drop(1006);
+      await failEveryAttempt();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0]).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_LOST, terminal: true });
+      expect(unavailable.mock.invocationCallOrder[0]).toBeLessThan(onError.mock.invocationCallOrder[0]);
+    });
+
+    test("R-139 (c) CONNECTION_CLOSED, terminal: a reserved close on an established session: onError once, after onStreamUnavailable", async () => {
+      lastClient().drop(4409);
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0]).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_CLOSED, terminal: true });
+      expect(unavailable.mock.invocationCallOrder[0]).toBeLessThan(onError.mock.invocationCallOrder[0]);
+    });
+
+    test("R-139 (d) REPUBLISH_FAILED, not terminal: a published stream not offered again after a recovery: onError once, after onReconnected, and the session stays up", async () => {
+      const reconnected = jest.fn();
+      brtc.onReconnected(reconnected);
+      await publishLocal("local-1");
+      mockGateway.subscribeTracks = [{ streamId: "call-1", trackId: "track-new", mid: "1" }];
+      mockGateway.failOfferSdp = true;
+
+      await loseAndRecover();
+      await jest.advanceTimersByTimeAsync(W * 2);
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0]).toMatchObject({ code: BandwidthRtcErrorCode.REPUBLISH_FAILED, terminal: false });
+      expect(reconnected).toHaveBeenCalledTimes(1);
+      expect(reconnected.mock.invocationCallOrder[0]).toBeLessThan(onError.mock.invocationCallOrder[0]);
+      expect((brtc as any).signaling.isRecovering).toBe(false);
+    });
+
+    test("R-139 (d) a re-publish that failed in a recovery that then ends for good: the held error is dropped, and only the terminal error is reported", async () => {
+      await publishLocal("local-1");
+      // The new peers do not connect: the rebuild's re-publish gives up waiting for its publishing connection
+      mockGateway.peerState = "connecting";
+      await loseAndRecover();
+      await jest.advanceTimersByTimeAsync(11_000);
+      expect(onError).not.toHaveBeenCalled();
+
+      lastClient().drop(1006);
+      // The rebuild failed: the next attempt starts after the pause between attempts
+      await jest.advanceTimersByTimeAsync(P);
+      await failEveryAttempt();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0]).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_LOST, terminal: true });
+    });
+
+    test("R-139 (f) the setup request is answered with an error: connect() rejects with one CONNECT_FAILED terminal error, the same object onError gets", async () => {
+      const outcome = await connectPending();
+
+      await failBeforeSetupAnswer("setup answered with an error");
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(outcome()?.error).toBe(onError.mock.calls[0][0]);
+      expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+    });
+
+    test.each([1011, 4000, 4401, 4409])(
+      "R-139 (g) the connection closes before the setup is answered with %d, a code the SDK does not retry: connect() rejects with one CONNECT_FAILED terminal error, the same object onError gets",
+      async (code) => {
+        const outcome = await connectPending();
+
+        lastClient().drop(code);
+        await flush();
+
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(outcome()?.error).toBe(onError.mock.calls[0][0]);
+        expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+      },
+    );
+
+    test("R-139 (h) the setup retries run out (R-14 (a)): connect() rejects with one CONNECT_FAILED terminal error, the same object onError gets", async () => {
+      const outcome = await connectPending();
+
+      await failBeforeSetupAnswer("retries run out");
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(outcome()?.error).toBe(onError.mock.calls[0][0]);
+      expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+      expect(outcome()?.error.message).toMatch(/^Could not connect within/);
+    });
+
+    test("R-139 (i) R-71 lost after the setup answer and before ready, and the recovery fails: connect() rejects with the CONNECTION_LOST terminal error onError gets", async () => {
+      const outcome = await connectPending();
+      lastClient().open();
+      await flush();
+
+      lastClient().drop(1006);
+      await failEveryAttempt();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(outcome()?.error).toBe(onError.mock.calls[0][0]);
+      expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECTION_LOST, terminal: true });
+    });
+
     test.each([4401, 4409])(
-      "R-71 a reserved close (%d) after the setup is answered and before the first ready: connect() rejects with the terminal error onError gets",
+      "R-139 (j) R-71 a reserved close (%d) after the setup is answered and before the first ready: connect() rejects with the terminal error onError gets",
       async (code) => {
         const outcome = await connectPending();
         lastClient().open();
@@ -2056,10 +2221,35 @@ describe("bandwidthRtcV1 session recovery", () => {
       },
     );
 
+    test("R-139 (k) the setup is answered but its first offer cannot be applied (no loss, no close): connect() rejects with one CONNECT_FAILED terminal error, the same object onError gets; the session is ended with a leave, nothing is retried, and nothing reaches onReady", async () => {
+      mockGateway.failSubscribeOffer = true;
+      const outcome = await connectPending();
+      onReady.mockClear();
+      const client = lastClient();
+      const clients = mockGateway.clients.length;
+
+      client.open();
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      const error = outcome()?.error;
+      expect(error).toBe(onError.mock.calls[0][0]);
+      expect(error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+      expect(error.message).toContain("Failed to set remote offer sdp");
+      expect(client.notifications).toContain("leave");
+      expect(mockGateway.clients).toHaveLength(clients);
+
+      // A ready the gateway sends after that changes nothing
+      client.emit("ready", {});
+      await flush();
+      expect(onReady).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
     test.each([
       ["R-51", "Unexpected server response: 403", "Invalid token"],
       ["R-52", "Unexpected server response: 409", "Endpoint already has an active connection"],
-    ])("%s a refused upgrade (%s): connect() rejects with the one coded error onError gets, its text unchanged", async (_id, response, message) => {
+    ])("R-139 (e) %s a refused upgrade (%s): connect() rejects with the one coded error onError gets, its text unchanged", async (_id, response, message) => {
       const outcome = await connectPending();
 
       lastClient().fail(response);
@@ -2070,6 +2260,179 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(error).toBe(onError.mock.calls[0][0]);
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ message, code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+    });
+  });
+
+  // The endpoint is in call 1 (stream call-1, announced) when a second call takes it over. The app tells the
+  // calls apart by stream id. Every offer is applied and answered; accept and decline name no stream, and a
+  // hang-up sends the id the app passes.
+  describe("R-137 a second call takes over the endpoint", () => {
+    let reconnecting: jest.Mock;
+    const ids = (mock: jest.Mock) => mock.mock.calls.map(([event]) => event.mediaStream.id);
+    const answers = () => methods(lastClient()).filter((m: string) => m === "answerSdp").length;
+    const callTwo = { "t-2": { from: "+15550002222", fromType: "call", autoAccepted: true } };
+    const promptTwo = { "t-2": { from: "+15550002222", fromType: "call", autoAccepted: false } };
+
+    // A gateway re-offer that takes the given call streams away and adds the given ones
+    async function offer(removes: string[], tracks: FakeTrackSpec[], trackMetadata?: object) {
+      mockGateway.reofferRemoves = removes;
+      await reoffer(tracks, trackMetadata);
+      mockGateway.reofferRemoves = [];
+    }
+
+    // Connected with autoAccept false, in call 1, and call 2 offered as a prompt
+    async function promptedForCallTwo() {
+      brtc.disconnect();
+      available.mockClear();
+      await connect({ autoAccept: false });
+      await offer([], [{ streamId: "call-2", trackId: "t-2", mid: "2" }], promptTwo);
+    }
+
+    // The app's callbacks, in the order they came
+    function events() {
+      const all = [
+        ...available.mock.calls.map(([event], i) => ({ order: available.mock.invocationCallOrder[i], event: `available ${event.mediaStream.id}` })),
+        ...unavailable.mock.calls.map(([event], i) => ({ order: unavailable.mock.invocationCallOrder[i], event: `unavailable ${event.mediaStream.id}` })),
+      ];
+      return all.sort((a, b) => a.order - b.order).map(({ event }) => event);
+    }
+
+    beforeEach(() => {
+      reconnecting = jest.fn();
+      brtc.onReconnecting(reconnecting);
+    });
+
+    test("R-137 (a) autoAccept true: an offer takes call 1 away, then an offer adds call 2: onStreamUnavailable (call 1), then onStreamAvailable (call 2, with its details), each once", async () => {
+      const answered = answers();
+
+      await offer(["call-1"], []);
+      await offer([], [{ streamId: "call-2", trackId: "t-2", mid: "2" }], callTwo);
+
+      expect(events()).toEqual(["available call-1", "unavailable call-1", "available call-2"]);
+      expect(available.mock.calls[1][0]).toMatchObject({ from: "+15550002222", fromType: "call", autoAccepted: true });
+      expect(answers()).toBe(answered + 2);
+      expect(onError).not.toHaveBeenCalled();
+      expect(reconnecting).not.toHaveBeenCalled();
+    });
+
+    test("R-137 (b) autoAccept false: call 2 is offered as a prompt and call 1 is untouched: onStreamAvailable (call 2, not auto-accepted) once, nothing for call 1", async () => {
+      await promptedForCallTwo();
+
+      expect(events()).toEqual(["available call-1", "available call-2"]);
+      expect(available.mock.calls[1][0]).toMatchObject({ from: "+15550002222", autoAccepted: false });
+      expect(unavailable).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    test("R-137 (b1) the app accepts: the accept names no stream; onStreamUnavailable (call 1) once when the switch has happened, and no second onStreamAvailable for call 2", async () => {
+      await promptedForCallTwo();
+
+      await brtc.acceptStream();
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "acceptStream")
+          .map((call: any) => call.params),
+      ).toEqual([{}]);
+      await offer(["call-1"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-1"]);
+    });
+
+    test("R-137 (b2) the app declines: the decline names no stream; call 1 goes on with nothing for it, and call 2 ends as a declined call ends", async () => {
+      await promptedForCallTwo();
+
+      await brtc.declineStream();
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "declineStream")
+          .map((call: any) => call.params),
+      ).toEqual([{}]);
+      await offer(["call-2"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-2"]);
+    });
+
+    test("R-137 (b3) hangupConnection() with call 2's id: the id is sent as given, and it goes as (b2)", async () => {
+      await promptedForCallTwo();
+
+      await brtc.hangupConnection("call-id-2", EndpointType.CALL_ID);
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "hangupConnection")
+          .map((call: any) => call.params),
+      ).toEqual([{ endpoint: "call-id-2", type: EndpointType.CALL_ID }]);
+      await offer(["call-2"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-2"]);
+    });
+
+    test("R-137 (b4) hangupConnection() with call 1's id: onStreamUnavailable (call 1) once; the prompt for call 2 stays and can still be accepted", async () => {
+      await promptedForCallTwo();
+
+      await brtc.hangupConnection("call-id-1", EndpointType.CALL_ID);
+      await offer(["call-1"], []);
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-1"]);
+
+      await brtc.acceptStream();
+
+      expect(methods(lastClient())).toContain("acceptStream");
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-1"]);
+    });
+
+    test.each([
+      ["no id", ""],
+      ["an id matching neither call", "call-id-9"],
+    ])("R-137 (b5) hangupConnection() with %s: the id is sent as given, and it goes as (b2)", async (_case, id) => {
+      await promptedForCallTwo();
+
+      await brtc.hangupConnection(id, EndpointType.CALL_ID);
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "hangupConnection")
+          .map((call: any) => call.params),
+      ).toEqual([{ endpoint: id, type: EndpointType.CALL_ID }]);
+      await offer(["call-2"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-2"]);
+    });
+
+    test("R-137 (c) both changes in ONE offer: onStreamUnavailable (call 1) and onStreamAvailable (call 2) each come once (their order is not guaranteed)", async () => {
+      const answered = answers();
+
+      await offer(["call-1"], [{ streamId: "call-2", trackId: "t-2", mid: "2" }], callTwo);
+
+      expect(ids(unavailable)).toEqual(["call-1"]);
+      expect(ids(available)).toEqual(["call-1", "call-2"]);
+      expect(answers()).toBe(answered + 1);
+      expect(onError).not.toHaveBeenCalled();
+      expect(reconnecting).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("R-140 connect() called while connected", () => {
+    test("R-140 the live session's socket is closed without a leave; a new session is set up on a fresh connect (no recovery parameter, the same device id); the old call streams are dropped with no callback and nothing reaches onError", async () => {
+      const old = lastClient();
+      const clientsBefore = mockGateway.clients.length;
+      mockGateway.subscribeTracks = [];
+
+      await connect();
+
+      expect(mockGateway.clients).toHaveLength(clientsBefore + 1);
+      expect(old.notifications).not.toContain("leave");
+      expect(old.ready).toBe(false);
+      const fresh = lastClient();
+      expect(recoverParam(fresh)).toBeNull();
+      expect(new URL(fresh.url).searchParams.get("uniqueId")).toBe(new URL(old.url).searchParams.get("uniqueId"));
+      expect(methods(fresh)[0]).toBe("setMediaPreferences");
+      expect(unavailable).not.toHaveBeenCalled();
+      expect(recovered).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+
+      // The old session's call is not presented by a later recovery of the new session
+      await loseAndRecover();
+      const recover = lastClient().calls.find((call: any) => call.method === "recoverSession");
+      expect(recover.params.subscribeStreams).toEqual([]);
+      expect(unavailable).not.toHaveBeenCalled();
     });
   });
 
@@ -2847,7 +3210,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-134 disconnect() while publish() is creating its offer, then connect(): that publish fails with the publish-failed error, and the next publish goes through", async () => {
+    test("R-138 (c) disconnect() while publish() is creating its offer, then connect(): that publish fails with the publish-failed error, and the next publish goes through", async () => {
       hangOn(currentPeers()[0], "createOffer");
       let settledYet = false;
       const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
@@ -2889,7 +3252,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect((brtc as any).offersInProgress).toBe(0);
     });
 
-    test("R-134 disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error (its offer was sent, so it is not the publish-failed case), and the next session's publish goes through", async () => {
+    test("R-138 (d) disconnect() while publish() waits for its offer's reply, and the socket's close event never comes: that publish settles with the not-connected error (its offer was sent, so it is not the publish-failed case), and the next session's publish goes through", async () => {
       mockGateway.unanswered.add("offerSdp");
       mockGateway.closeEventLost = true;
       let settledYet = false;
@@ -2910,7 +3273,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(offersOn(lastClient())).toHaveLength(1);
     });
 
-    test("R-134 disconnect() while publish() applies its answer: that publish fails with the publish-failed error, not the peer connection's close", async () => {
+    test("R-138 (e) disconnect() while publish() applies its answer: that publish fails with the publish-failed error, not the peer connection's close", async () => {
       hangOn(currentPeers()[0], "setRemoteDescription", "v=0 answer");
       let settledYet = false;
       const first = settled(publishLocal("local-1")).finally(() => (settledYet = true));
@@ -2925,7 +3288,25 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(outcome.error.message).toBe("Publish failed: disconnect() was called while publishing");
     });
 
-    test("R-134 disconnect() while publish() waits for the microphone: it fails with the publish-failed error and the media it captured is stopped", async () => {
+    test("R-138 (b) disconnect() while publish() waits for the publish lock, before its connection check: it fails with the publish-failed error and its offer is never written", async () => {
+      mockGateway.unanswered.add("offerSdp");
+      const first = settled(publishLocal("local-1"));
+      await flush();
+      const second = settled(publishLocal("local-2"));
+      await flush();
+      const client = lastClient();
+      expect(offersOn(client)).toHaveLength(1);
+
+      brtc.disconnect();
+      const [one, two] = await Promise.all([first, second]);
+
+      expect(one.error.message).toBe('Cannot call "offerSdp": not connected');
+      expect(two.error).toBeInstanceOf(BandwidthRtcError);
+      expect(two.error.message).toBe("Publish failed: disconnect() was called while publishing");
+      expect(offersOn(client)).toHaveLength(1);
+    });
+
+    test("R-138 (c) disconnect() while publish() waits for the microphone: it fails with the publish-failed error and the media it captured is stopped", async () => {
       const mic = localTrack("mic-captured");
       let grant!: () => void;
       getUserMedia.mockReturnValue(new Promise((resolve) => (grant = () => resolve(new FakeMediaStream("captured", [mic])))));
@@ -3082,7 +3463,7 @@ describe("bandwidthRtcV1 session recovery", () => {
       });
     });
 
-    test("R-135 (e) disconnect() while it is pending: publish() fails with the not-connected error and its media is released", async () => {
+    test("R-138 (f) R-135 (e) disconnect() while it is pending: publish() fails with the not-connected error and its media is released", async () => {
       const mic = capturedStream();
       const { publishing } = await publishWrittenThenLost({ audio: true });
       brtc.disconnect();
