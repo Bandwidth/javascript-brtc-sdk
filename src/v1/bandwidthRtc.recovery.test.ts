@@ -11,6 +11,9 @@ const mockGateway = {
   // Call streams a later subscribe re-offer ("v=0 subscribe-reoffer") delivers; reuse delivers the
   // connection's existing track object again, as a duplicate
   reofferTracks: [] as FakeTrackSpec[],
+  // Call streams a later subscribe re-offer takes away: their m-section goes inactive, so the browser
+  // removes their tracks. Like a browser applying a remote description, removals come before new tracks.
+  reofferRemoves: [] as string[],
   recoverResult: { recovered: true } as any,
   // When set, recoverSession is answered with this JSON-RPC error instead
   recoverError: undefined as any,
@@ -180,6 +183,11 @@ class FakePeerConnection {
     if (description.sdp === "v=0 subscribe-offer" && mockGateway.failSubscribeOffer) {
       throw new Error("Failed to set remote offer sdp");
     }
+    if (description.sdp === "v=0 subscribe-reoffer") {
+      for (const streamId of mockGateway.reofferRemoves) {
+        this.endCall(streamId);
+      }
+    }
     const specs =
       description.sdp === "v=0 subscribe-offer" ? mockGateway.subscribeTracks : description.sdp === "v=0 subscribe-reoffer" ? mockGateway.reofferTracks : [];
     // Like a browser, fire ontrack before the promise resolves
@@ -324,6 +332,7 @@ describe("bandwidthRtcV1 session recovery", () => {
     mockGateway.clients.length = 0;
     mockGateway.subscribeTracks = [{ streamId: "call-1", trackId: "track-old", mid: "1" }];
     mockGateway.reofferTracks = [];
+    mockGateway.reofferRemoves = [];
     mockGateway.recoverResult = { recovered: true };
     mockGateway.recoverError = undefined;
     mockGateway.answerOfferDetails = {};
@@ -2066,6 +2075,152 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(error).toBe(onError.mock.calls[0][0]);
       expect(error).toBeInstanceOf(Error);
       expect(error).toMatchObject({ message, code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+    });
+  });
+
+  // The endpoint is in call 1 (stream call-1, announced) when a second call takes it over. The app tells the
+  // calls apart by stream id. Every offer is applied and answered; accept and decline name no stream, and a
+  // hang-up sends the id the app passes.
+  describe("R-137 a second call takes over the endpoint", () => {
+    let reconnecting: jest.Mock;
+    const ids = (mock: jest.Mock) => mock.mock.calls.map(([event]) => event.mediaStream.id);
+    const answers = () => methods(lastClient()).filter((m: string) => m === "answerSdp").length;
+    const callTwo = { "t-2": { from: "+15550002222", fromType: "call", autoAccepted: true } };
+    const promptTwo = { "t-2": { from: "+15550002222", fromType: "call", autoAccepted: false } };
+
+    // A gateway re-offer that takes the given call streams away and adds the given ones
+    async function offer(removes: string[], tracks: FakeTrackSpec[], trackMetadata?: object) {
+      mockGateway.reofferRemoves = removes;
+      await reoffer(tracks, trackMetadata);
+      mockGateway.reofferRemoves = [];
+    }
+
+    // Connected with autoAccept false, in call 1, and call 2 offered as a prompt
+    async function promptedForCallTwo() {
+      brtc.disconnect();
+      available.mockClear();
+      await connect({ autoAccept: false });
+      await offer([], [{ streamId: "call-2", trackId: "t-2", mid: "2" }], promptTwo);
+    }
+
+    // The app's callbacks, in the order they came
+    function events() {
+      const all = [
+        ...available.mock.calls.map(([event], i) => ({ order: available.mock.invocationCallOrder[i], event: `available ${event.mediaStream.id}` })),
+        ...unavailable.mock.calls.map(([event], i) => ({ order: unavailable.mock.invocationCallOrder[i], event: `unavailable ${event.mediaStream.id}` })),
+      ];
+      return all.sort((a, b) => a.order - b.order).map(({ event }) => event);
+    }
+
+    beforeEach(() => {
+      reconnecting = jest.fn();
+      brtc.onReconnecting(reconnecting);
+    });
+
+    test("R-137 (a) autoAccept true: an offer takes call 1 away, then an offer adds call 2: onStreamUnavailable (call 1), then onStreamAvailable (call 2, with its details), each once", async () => {
+      const answered = answers();
+
+      await offer(["call-1"], []);
+      await offer([], [{ streamId: "call-2", trackId: "t-2", mid: "2" }], callTwo);
+
+      expect(events()).toEqual(["available call-1", "unavailable call-1", "available call-2"]);
+      expect(available.mock.calls[1][0]).toMatchObject({ from: "+15550002222", fromType: "call", autoAccepted: true });
+      expect(answers()).toBe(answered + 2);
+      expect(onError).not.toHaveBeenCalled();
+      expect(reconnecting).not.toHaveBeenCalled();
+    });
+
+    test("R-137 (b) autoAccept false: call 2 is offered as a prompt and call 1 is untouched: onStreamAvailable (call 2, not auto-accepted) once, nothing for call 1", async () => {
+      await promptedForCallTwo();
+
+      expect(events()).toEqual(["available call-1", "available call-2"]);
+      expect(available.mock.calls[1][0]).toMatchObject({ from: "+15550002222", autoAccepted: false });
+      expect(unavailable).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    test("R-137 (b1) the app accepts: the accept names no stream; onStreamUnavailable (call 1) once when the switch has happened, and no second onStreamAvailable for call 2", async () => {
+      await promptedForCallTwo();
+
+      await brtc.acceptStream();
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "acceptStream")
+          .map((call: any) => call.params),
+      ).toEqual([{}]);
+      await offer(["call-1"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-1"]);
+    });
+
+    test("R-137 (b2) the app declines: the decline names no stream; call 1 goes on with nothing for it, and call 2 ends as a declined call ends", async () => {
+      await promptedForCallTwo();
+
+      await brtc.declineStream();
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "declineStream")
+          .map((call: any) => call.params),
+      ).toEqual([{}]);
+      await offer(["call-2"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-2"]);
+    });
+
+    test("R-137 (b3) hangupConnection() with call 2's id: the id is sent as given, and it goes as (b2)", async () => {
+      await promptedForCallTwo();
+
+      await brtc.hangupConnection("call-id-2", EndpointType.CALL_ID);
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "hangupConnection")
+          .map((call: any) => call.params),
+      ).toEqual([{ endpoint: "call-id-2", type: EndpointType.CALL_ID }]);
+      await offer(["call-2"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-2"]);
+    });
+
+    test("R-137 (b4) hangupConnection() with call 1's id: onStreamUnavailable (call 1) once; the prompt for call 2 stays and can still be accepted", async () => {
+      await promptedForCallTwo();
+
+      await brtc.hangupConnection("call-id-1", EndpointType.CALL_ID);
+      await offer(["call-1"], []);
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-1"]);
+
+      await brtc.acceptStream();
+
+      expect(methods(lastClient())).toContain("acceptStream");
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-1"]);
+    });
+
+    test.each([
+      ["no id", ""],
+      ["an id matching neither call", "call-id-9"],
+    ])("R-137 (b5) hangupConnection() with %s: the id is sent as given, and it goes as (b2)", async (_case, id) => {
+      await promptedForCallTwo();
+
+      await brtc.hangupConnection(id, EndpointType.CALL_ID);
+      expect(
+        lastClient()
+          .calls.filter((call: any) => call.method === "hangupConnection")
+          .map((call: any) => call.params),
+      ).toEqual([{ endpoint: id, type: EndpointType.CALL_ID }]);
+      await offer(["call-2"], []);
+
+      expect(events()).toEqual(["available call-1", "available call-2", "unavailable call-2"]);
+    });
+
+    test("R-137 (c) both changes in ONE offer: onStreamUnavailable (call 1) and onStreamAvailable (call 2) each come once (their order is not guaranteed)", async () => {
+      const answered = answers();
+
+      await offer(["call-1"], [{ streamId: "call-2", trackId: "t-2", mid: "2" }], callTwo);
+
+      expect(ids(unavailable)).toEqual(["call-1"]);
+      expect(ids(available)).toEqual(["call-1", "call-2"]);
+      expect(answers()).toBe(answered + 1);
+      expect(onError).not.toHaveBeenCalled();
+      expect(reconnecting).not.toHaveBeenCalled();
     });
   });
 
