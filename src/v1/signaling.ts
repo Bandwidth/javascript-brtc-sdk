@@ -86,6 +86,25 @@ const FATAL_HANDSHAKE_ERRORS: Record<string, { status: number; logMessage: strin
  */
 const RETRY_CLOSE_CODES = new Set([1001]);
 
+/**
+ * One connect() call's first socket while the session is set up on it. Kept per call, not in fields,
+ * so a late event from an earlier call's socket can never read a later call's state.
+ */
+type FirstSocketSetup = {
+  ws: JsonRpcClient;
+  // Settles that connect() call
+  waiter: { resolve: () => void; reject: (error: Error) => void };
+  // Until the session is established, rpc-websockets auto-reconnects with a brand new underlying
+  // WebSocket (same JsonRpcClient instance), so "open" fires again on every reconnect
+  hasConnectedOnce: boolean;
+  // How long connect()'s own retries may go on, from the first that failed (recoveryWindowMs)
+  windowMs: number;
+  // When that window ends; set by the first failed retry
+  retryDeadline?: number;
+  // Why the latest retry failed, for the error connect() fails with
+  lastFailure: string;
+};
+
 class Signaling extends EventEmitter {
   private defaultWebsocketUrl: string = "wss://gateway.pv.prod.global.aws.bandwidth.com/prod/gateway-service/api/v1/endpoints";
   private ws: JsonRpcClient | null = null;
@@ -141,11 +160,6 @@ class Signaling extends EventEmitter {
   }
 
   connect(authParams: RtcAuthParams, options?: RtcOptions) {
-    // Until the session is established, rpc-websockets auto-reconnects with a brand new
-    // underlying WebSocket (same JsonRpcClient instance), so "open" fires again on every
-    // reconnect. Scoped to this connect() call so a fresh top-level connect() always starts as false.
-    let hasConnectedOnce = false;
-
     if (this.isRecovering) {
       // The session is being reconnected already: start nothing new, and settle with the outcome.
       // After a disconnect() it is not (isRecovering is false): the attempts that only deliver the
@@ -166,184 +180,212 @@ class Signaling extends EventEmitter {
         this._disconnect(false);
       }
 
-      let rtcOptions: RtcOptions = {
-        websocketUrl: this.defaultWebsocketUrl,
-      };
-
-      if (options) {
-        rtcOptions = { ...rtcOptions, ...options };
-      }
-      this.rtcOptions = rtcOptions;
-      this.authParams = authParams;
-      this.state = "connecting";
-      this.recoveryAttempt = 0;
-      this.readyReported = false;
-      const websocketUrl = this.websocketUrl();
-      logger.debug(`Connecting to ${redactToken(websocketUrl)}`);
-      console.log(`Connecting to ${redactToken(websocketUrl)}`);
-
-      // While connect() sets the session up, rpc-websockets retries the first socket
-      // itself. Once the session is established that is switched off, and a lost
-      // connection goes to connectionLost() instead.
-      const ws = new JsonRpcClient(websocketUrl, {
-        autoconnect: true,
-        reconnect: true,
-        max_reconnects: 0, // Unlimited
-      });
-
-      logger.debug(`Connected to ${redactToken(websocketUrl)}`);
-      this.ws = ws;
-      this.socketGeneration++;
-
-      // The session cannot continue on this socket: tear it down and tell the
-      // application. On a reconnect the connect() promise has already settled, so
-      // the event is the only thing that reaches it.
-      const failSession = (error: Error) => {
-        logger.error(error.message);
-        reject(error);
-        this.emit("fatalError", error);
-        this._disconnect(false);
+      const ws = this.openFirstSocket(authParams, options);
+      const setup: FirstSocketSetup = {
+        ws,
+        waiter: { resolve, reject },
+        hasConnectedOnce: false,
+        windowMs: this.rtcOptions!.recoveryWindowMs ?? DEFAULT_RECOVERY_WINDOW_MS,
+        lastFailure: "",
       };
 
       this.forwardGatewayEvents(ws);
-
-      // Before the setup is answered, the websocket client retries by itself, every second, a socket
-      // that never opened or one the gateway closed with 1001, as on main. It may do so for
-      // recoveryWindowMs (the same window a recovery uses) from the first failure. A retry whose
-      // socket is open when the window ends goes on; otherwise connect() fails once and the retries
-      // stop (closing the socket turns them off).
-      const windowMs = rtcOptions.recoveryWindowMs ?? DEFAULT_RECOVERY_WINDOW_MS;
-      let setupRetryDeadline: number | undefined;
-      let lastSetupFailure = "";
-      const setupRetryFailed = (reason: string) => {
-        lastSetupFailure = reason;
-        if (setupRetryDeadline !== undefined && Date.now() >= setupRetryDeadline) {
-          failSession(
-            new BandwidthRtcError(`Could not connect within ${windowMs}ms: ${reason}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }),
-          );
-          return;
-        }
-        if (setupRetryDeadline !== undefined) {
-          return;
-        }
-        setupRetryDeadline = Date.now() + windowMs;
-        this.setupRetryTimer = setTimeout(() => {
-          this.setupRetryTimer = undefined;
-          if (this.ws !== ws || this.state !== "connecting" || this.socketOpen) {
-            return;
-          }
-          failSession(
-            new BandwidthRtcError(`Could not connect within ${windowMs}ms: ${lastSetupFailure}`, {
-              code: BandwidthRtcErrorCode.CONNECT_FAILED,
-              terminal: true,
-            }),
-          );
-        }, windowMs);
-      };
-
-      ws.on("open", async () => {
-        logger.debug("Websocket open");
-        const isReconnect = hasConnectedOnce;
-        hasConnectedOnce = true;
-        if (!isReconnect && globalThis.addEventListener) {
-          globalThis.addEventListener("beforeunload", (event) => {
-            this.disconnect();
-          });
-        }
-        let preferencesResponse;
-        try {
-          preferencesResponse = await this.setMediaPreferences();
-        } catch (err: any) {
-          // A close fails this call too, and the close handler owns what happens next.
-          if (this.ws !== ws || !this.socketOpen) return;
-          failSession(
-            new BandwidthRtcError(`setMediaPreferences failed: ${err?.message ?? err}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }),
-          );
-          return;
-        }
-        // logger.debug(`Media preferences set`, preferencesResponse);
-        // Disconnected, or replaced by another connect(), while the call was in flight
-        if (this.ws !== ws) {
-          return;
-        }
-        this.sessionEstablished(ws);
-        // Setup Peers. isReconnect tells the caller whether existing peer connections/media
-        // need to be rebuilt and re-published, rather than created for the first time.
-        this.emit("init", preferencesResponse, isReconnect);
-        logger.debug("Websocket configured");
-      });
-
-      const waiter = { resolve, reject };
-      this.connectWaiter = waiter;
-      ws.on("ready", async (readyMetadata: ReadyMetadata) => {
-        if (this.connectWaiter === waiter) {
-          this.connectWaiter = undefined;
-        }
-        this.handleReady(readyMetadata);
-        resolve();
-      });
-
-      ws.on("error", (error: ErrorEvent) => {
-        const fatal = FATAL_HANDSHAKE_ERRORS[error.message];
-        if (fatal) {
-          logger.error(fatal.logMessage);
-          ws.close(fatal.status);
-          ws.setAutoReconnect(false);
-          reject(new Error(fatal.error));
-          // On a reconnect the connect() promise has long since resolved, so the
-          // reject above goes nowhere and the application is left holding a session
-          // that will never come back. Surface it as an event too.
-          this.emit("fatalError", new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }));
-          // Disconnect without calling leave since we are not connected
-          this._disconnect(false);
-          return;
-        }
-        // An established session that hits a socket error is lost, whether or not a close follows
-        if (this.state === "connected") {
-          this.socketLost(ws, `websocket error: ${error?.message}`);
-          return;
-        }
-        // TODO: make this a more informative error message
-        logger.error(`Websocket error: ${error.message}`);
-        if (this.pingInterval) {
-          clearInterval(this.pingInterval);
-        }
-        // Before the setup is answered: a socket that failed to open, which the client retries
-        if (this.state === "connecting") {
-          setupRetryFailed(`websocket error: ${error?.message}`);
-        }
-      });
-
-      ws.on("close", (code: number) => {
-        logger.debug(`Websocket closed: ${code}`);
-        if (this.state === "connected") {
-          this.socketLost(ws, `websocket closed with code ${code}`, code);
-          return;
-        }
-        // Before the gateway has answered the setup this is a connect failure: connect() fails once,
-        // with no recovery and no retry of our own; the application decides. 1001 still lets
-        // rpc-websockets retry, as on main, within the window above.
-        if (this.pingInterval) {
-          clearInterval(this.pingInterval);
-        }
-        if (RETRY_CLOSE_CODES.has(code)) {
-          setupRetryFailed(`websocket closed with code ${code}`);
-        } else {
-          // rpc-websockets schedules its own reconnect synchronously, before it
-          // fires the "close" event we're handling here, so setAutoReconnect(false)
-          // alone is too late — the pending timer has to be cleared directly.
-          clearTimeout((ws as any).reconnect_timer_id);
-          ws.setAutoReconnect(false);
-          // Rejects connect(), or, when the gateway's ready already resolved it, is the one terminal error
-          failSession(
-            new BandwidthRtcError(`Connection closed with code ${code} before the session was set up`, {
-              code: BandwidthRtcErrorCode.CONNECT_FAILED,
-              terminal: true,
-            }),
-          );
-        }
-      });
+      ws.on("open", () => this.onFirstSocketOpen(setup));
+      this.connectWaiter = setup.waiter;
+      ws.on("ready", (readyMetadata: ReadyMetadata) => this.onFirstSocketReady(setup, readyMetadata));
+      ws.on("error", (error: ErrorEvent) => this.onFirstSocketError(setup, error));
+      ws.on("close", (code: number) => this.onFirstSocketClose(setup, code));
     });
+  }
+
+  /**
+   * Starts a new session for connect(): takes its options and credentials, and opens its first socket.
+   * While connect() sets the session up, rpc-websockets retries that socket itself. Once the session
+   * is established that is switched off, and a lost connection goes to connectionLost() instead.
+   */
+  private openFirstSocket(authParams: RtcAuthParams, options?: RtcOptions): JsonRpcClient {
+    let rtcOptions: RtcOptions = {
+      websocketUrl: this.defaultWebsocketUrl,
+    };
+
+    if (options) {
+      rtcOptions = { ...rtcOptions, ...options };
+    }
+    this.rtcOptions = rtcOptions;
+    this.authParams = authParams;
+    this.state = "connecting";
+    this.recoveryAttempt = 0;
+    this.readyReported = false;
+    const websocketUrl = this.websocketUrl();
+    logger.debug(`Connecting to ${redactToken(websocketUrl)}`);
+    console.log(`Connecting to ${redactToken(websocketUrl)}`);
+
+    const ws = new JsonRpcClient(websocketUrl, {
+      autoconnect: true,
+      reconnect: true,
+      max_reconnects: 0, // Unlimited
+    });
+
+    logger.debug(`Connected to ${redactToken(websocketUrl)}`);
+    this.ws = ws;
+    this.socketGeneration++;
+    return ws;
+  }
+
+  /**
+   * The session cannot continue on connect()'s socket: tear it down and tell the application. On a
+   * reconnect the connect() promise has already settled, so the event is the only thing that reaches it.
+   */
+  private failSetup(setup: FirstSocketSetup, error: Error) {
+    logger.error(error.message);
+    setup.waiter.reject(error);
+    this.emit("fatalError", error);
+    this._disconnect(false);
+  }
+
+  /**
+   * Before the setup is answered, the websocket client retries by itself, every second, a socket
+   * that never opened or one the gateway closed with 1001, as on main. It may do so for
+   * recoveryWindowMs (the same window a recovery uses) from the first failure. A retry whose
+   * socket is open when the window ends goes on; otherwise connect() fails once and the retries
+   * stop (closing the socket turns them off).
+   */
+  private setupRetryFailed(setup: FirstSocketSetup, reason: string) {
+    setup.lastFailure = reason;
+    if (setup.retryDeadline !== undefined && Date.now() >= setup.retryDeadline) {
+      this.failSetup(
+        setup,
+        new BandwidthRtcError(`Could not connect within ${setup.windowMs}ms: ${reason}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }),
+      );
+      return;
+    }
+    if (setup.retryDeadline !== undefined) {
+      return;
+    }
+    setup.retryDeadline = Date.now() + setup.windowMs;
+    this.setupRetryTimer = setTimeout(() => {
+      this.setupRetryTimer = undefined;
+      if (this.ws !== setup.ws || this.state !== "connecting" || this.socketOpen) {
+        return;
+      }
+      this.failSetup(
+        setup,
+        new BandwidthRtcError(`Could not connect within ${setup.windowMs}ms: ${setup.lastFailure}`, {
+          code: BandwidthRtcErrorCode.CONNECT_FAILED,
+          terminal: true,
+        }),
+      );
+    }, setup.windowMs);
+  }
+
+  /** connect()'s socket opened (again, on a retry before the setup is answered): set the session up on it. */
+  private async onFirstSocketOpen(setup: FirstSocketSetup) {
+    const { ws } = setup;
+    logger.debug("Websocket open");
+    const isReconnect = setup.hasConnectedOnce;
+    setup.hasConnectedOnce = true;
+    if (!isReconnect && globalThis.addEventListener) {
+      globalThis.addEventListener("beforeunload", (event) => {
+        this.disconnect();
+      });
+    }
+    let preferencesResponse;
+    try {
+      preferencesResponse = await this.setMediaPreferences();
+    } catch (err: any) {
+      // A close fails this call too, and the close handler owns what happens next.
+      if (this.ws !== ws || !this.socketOpen) {
+        return;
+      }
+      this.failSetup(
+        setup,
+        new BandwidthRtcError(`setMediaPreferences failed: ${err?.message ?? err}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }),
+      );
+      return;
+    }
+    // logger.debug(`Media preferences set`, preferencesResponse);
+    // Disconnected, or replaced by another connect(), while the call was in flight
+    if (this.ws !== ws) {
+      return;
+    }
+    this.sessionEstablished(ws);
+    // Setup Peers. isReconnect tells the caller whether existing peer connections/media
+    // need to be rebuilt and re-published, rather than created for the first time.
+    this.emit("init", preferencesResponse, isReconnect);
+    logger.debug("Websocket configured");
+  }
+
+  /** The gateway's ready on connect()'s socket: connect() resolves. */
+  private async onFirstSocketReady(setup: FirstSocketSetup, readyMetadata: ReadyMetadata) {
+    if (this.connectWaiter === setup.waiter) {
+      this.connectWaiter = undefined;
+    }
+    this.handleReady(readyMetadata);
+    setup.waiter.resolve();
+  }
+
+  private onFirstSocketError(setup: FirstSocketSetup, error: ErrorEvent) {
+    const { ws } = setup;
+    const fatal = FATAL_HANDSHAKE_ERRORS[error.message];
+    if (fatal) {
+      logger.error(fatal.logMessage);
+      ws.close(fatal.status);
+      ws.setAutoReconnect(false);
+      setup.waiter.reject(new Error(fatal.error));
+      // On a reconnect the connect() promise has long since resolved, so the
+      // reject above goes nowhere and the application is left with a session
+      // that will never come back. Surface it as an event too.
+      this.emit("fatalError", new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }));
+      // Disconnect without calling leave since we are not connected
+      this._disconnect(false);
+      return;
+    }
+    // An established session that hits a socket error is lost, whether or not a close follows
+    if (this.state === "connected") {
+      this.socketLost(ws, `websocket error: ${error?.message}`);
+      return;
+    }
+    // TODO: make this a more informative error message
+    logger.error(`Websocket error: ${error.message}`);
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+    }
+    // Before the setup is answered: a socket that failed to open, which the client retries
+    if (this.state === "connecting") {
+      this.setupRetryFailed(setup, `websocket error: ${error?.message}`);
+    }
+  }
+
+  private onFirstSocketClose(setup: FirstSocketSetup, code: number) {
+    const { ws } = setup;
+    logger.debug(`Websocket closed: ${code}`);
+    if (this.state === "connected") {
+      this.socketLost(ws, `websocket closed with code ${code}`, code);
+      return;
+    }
+    // Before the gateway has answered the setup this is a connect failure: connect() fails once,
+    // with no recovery and no retry of our own; the application decides. 1001 still lets
+    // rpc-websockets retry, as on main, within the window (setupRetryFailed).
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+    }
+    if (RETRY_CLOSE_CODES.has(code)) {
+      this.setupRetryFailed(setup, `websocket closed with code ${code}`);
+    } else {
+      // rpc-websockets schedules its own reconnect synchronously, before it
+      // fires the "close" event we're handling here, so setAutoReconnect(false)
+      // alone is too late — the pending timer has to be cleared directly.
+      clearTimeout((ws as any).reconnect_timer_id);
+      ws.setAutoReconnect(false);
+      // Rejects connect(), or, when the gateway's ready already resolved it, is the one terminal error
+      this.failSetup(
+        setup,
+        new BandwidthRtcError(`Connection closed with code ${code} before the session was set up`, {
+          code: BandwidthRtcErrorCode.CONNECT_FAILED,
+          terminal: true,
+        }),
+      );
+    }
   }
 
   // The autoAccept this session asks for: setMediaPreferences sends it, and every recoverSession
