@@ -2217,6 +2217,31 @@ describe("bandwidthRtcV1 session recovery", () => {
       },
     );
 
+    test("R-139 (k) the setup is answered but its first offer cannot be applied (no loss, no close): connect() rejects with one CONNECT_FAILED terminal error, the same object onError gets; the session is ended with a leave, nothing is retried, and nothing reaches onReady", async () => {
+      mockGateway.failSubscribeOffer = true;
+      const outcome = await connectPending();
+      onReady.mockClear();
+      const client = lastClient();
+      const clients = mockGateway.clients.length;
+
+      client.open();
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      const error = outcome()?.error;
+      expect(error).toBe(onError.mock.calls[0][0]);
+      expect(error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+      expect(error.message).toContain("Failed to set remote offer sdp");
+      expect(client.notifications).toContain("leave");
+      expect(mockGateway.clients).toHaveLength(clients);
+
+      // A ready the gateway sends after that changes nothing
+      client.emit("ready", {});
+      await flush();
+      expect(onReady).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
     test.each([
       ["R-51", "Unexpected server response: 403", "Invalid token"],
       ["R-52", "Unexpected server response: 409", "Endpoint already has an active connection"],

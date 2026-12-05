@@ -1564,7 +1564,16 @@ export class BandwidthRtc {
         this.signaling.reportConnectionLost(`rebuilding the peer connections failed: ${err}`);
         return;
       }
-      throw err;
+      // The setup was answered, but its offers could not be applied or answered, with no loss and no
+      // close: the session cannot be used. It ends here, with one error for connect() and onError.
+      // (This runs as a signaling event listener, so a rethrow would reach nobody.)
+      logger.error("Building the peer connections from the setup answer failed", err);
+      this.stopHeartbeatWatchdogs();
+      this.closePeer(this.publishingPeerConnection);
+      this.closePeer(this.subscribingPeerConnection);
+      this.publishingPeerConnection = undefined;
+      this.subscribingPeerConnection = undefined;
+      this.signaling.setupFailed((err as any)?.message ?? `${err}`);
     } finally {
       this.buildingPeers = false;
       installed();
