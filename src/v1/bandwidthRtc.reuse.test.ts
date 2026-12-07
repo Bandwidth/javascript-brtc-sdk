@@ -20,6 +20,8 @@ jest.mock("./rpcClient", () => {
     close() {
       this.ready = false;
     }
+    // Every call is answered at once, so none is ever pending
+    failPendingCalls() {}
     notify() {
       return Promise.resolve();
     }
