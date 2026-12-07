@@ -2246,6 +2246,44 @@ describe("bandwidthRtcV1 session recovery", () => {
       expect(onError).toHaveBeenCalledTimes(1);
     });
 
+    test.each(["refused upgrade", "closed before the setup answer", "setup offers not applicable"])(
+      "R-139 (a) a connect() made from inside onError after a failed connect (%s) sets the new session up and resolves",
+      async (moment) => {
+        let second: { value?: any; error?: any } | undefined;
+        onError.mockImplementationOnce(() => {
+          // A terminal error: the app starts again, as the README says, from inside the callback
+          mockGateway.failSubscribeOffer = false;
+          settled(brtc.connect({ endpointToken: "t2" })).then((result) => (second = result));
+        });
+        if (moment === "setup offers not applicable") {
+          mockGateway.failSubscribeOffer = true;
+        }
+        const outcome = await connectPending();
+        const failed = lastClient();
+
+        if (moment === "refused upgrade") {
+          failed.fail("Unexpected server response: 403");
+        } else if (moment === "closed before the setup answer") {
+          failed.drop(1011);
+        } else {
+          failed.open();
+        }
+        await flush();
+        expect(outcome()?.error).toMatchObject({ code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
+
+        const fresh = lastClient();
+        expect(fresh).not.toBe(failed);
+        fresh.open();
+        await flush();
+        fresh.emit("ready", {});
+        await flush();
+
+        expect(second).toEqual({ value: undefined });
+        expect(methods(fresh)).toContain("setMediaPreferences");
+        expect(onError).toHaveBeenCalledTimes(1);
+      },
+    );
+
     test.each([
       ["R-51", "Unexpected server response: 403", "Invalid token"],
       ["R-52", "Unexpected server response: 409", "Endpoint already has an active connection"],
