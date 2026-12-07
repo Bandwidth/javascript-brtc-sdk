@@ -5,8 +5,34 @@ export interface SetMediaPreferencesWebRtcResponse {
   endpointId: string;
   deviceId: string;
   publishSdpOffer: SdpOffer;
-  subscribeSdpOffer: SdpOffer;
+  /** May carry the details of calls it offers, as an sdpOffer notification does */
+  subscribeSdpOffer: SdpOffer & CallDetailsByOffer;
 }
+/** The stream ids a recoverSession request carries, so the gateway can rebuild the peers. */
+export interface RecoverSessionParams {
+  /** msid of each local stream being published */
+  publishStreamIds: string[];
+  /** Each call stream being received, with the mid of its m-section on the subscribing peer */
+  subscribeStreams: { streamId: string; mid: string }[];
+}
+
+/** Result of recoverSession: the setMediaPreferences shape, plus whether the session was recovered. */
+export interface RecoverSessionResult extends SetMediaPreferencesWebRtcResponse {
+  recovered: boolean;
+  /** "cannotRecover" when recovered is false */
+  reason?: string;
+}
+
+/** Fired after a call stream survived a recovery: new remote tracks were swapped into the stream object the application holds. */
+export interface StreamRecoveredEvent {
+  /** The gateway's id for the stream; the same as mediaStream.id, and unchanged by a recovery */
+  streamId: string;
+  /** The same MediaStream object the application received on onStreamAvailable */
+  mediaStream: MediaStream;
+  /** Old remote track id to the new one that replaced it; remote track ids are not preserved by a recovery */
+  trackIds: { [oldTrackId: string]: string };
+}
+
 export interface SdpOffer {
   peerType: string;
   sdpOffer: string;
@@ -17,11 +43,12 @@ export interface SdpAnswer {
   sdpAnswer: string;
 }
 
-export interface SubscribeSdpOffer {
-  sdpOffer: string;
-  sdpRevision: number;
-  /** "publish" routes to the publishing connection; absent means subscribe, for older gateways. */
-  peerType?: string;
+/**
+ * The caller details a subscribe offer carries for the calls it offers: under the id of the track the
+ * gateway offers, and, from gateways that send it, under the stream id. A subscribe offer carries
+ * them wherever it comes: an sdpOffer notification, or a setMediaPreferences or recoverSession answer.
+ */
+export interface CallDetailsByOffer {
   /**
    * Per-track stream metadata keyed by track id, sent alongside the offer that
    * adds a call's subscribe track. The SDK derives stream-available from the
@@ -32,6 +59,17 @@ export interface SubscribeSdpOffer {
   trackMetadata?: {
     [trackId: string]: TrackMetadata;
   };
+  /** The same details keyed by stream id. Read first: the stream id names the call alone. */
+  streamMetadata?: {
+    [streamId: string]: TrackMetadata;
+  };
+}
+
+export interface SubscribeSdpOffer extends CallDetailsByOffer {
+  sdpOffer: string;
+  sdpRevision: number;
+  /** "publish" routes to the publishing connection; absent means subscribe, for older gateways. */
+  peerType?: string;
 }
 
 /**
