@@ -237,10 +237,21 @@ class Signaling extends EventEmitter {
    * reconnect the connect() promise has already settled, so the event is the only thing that reaches it.
    */
   private failSetup(setup: FirstSocketSetup, error: Error) {
+    this.endFailedSetup(setup.waiter, error, false);
+  }
+
+  /**
+   * The one way a setup that failed ends: torn down first (with a leave when the gateway has a session
+   * for this device), then connect() rejects and onError gets the same error. In that order, a
+   * connect() the application makes from inside onError starts on a clean slate and nothing tears it
+   * down afterwards.
+   */
+  private endFailedSetup(waiter: { reject: (error: Error) => void } | undefined, error: Error, leave: boolean) {
     logger.error(error.message);
-    setup.waiter.reject(error);
+    this.connectWaiter = undefined;
+    this._disconnect(leave);
+    waiter?.reject(error);
     this.emit("fatalError", error);
-    this._disconnect(false);
   }
 
   /**
@@ -331,15 +342,8 @@ class Signaling extends EventEmitter {
       logger.error(fatal.logMessage);
       ws.close(fatal.status);
       ws.setAutoReconnect(false);
-      // One error object for both: connect() rejects with it, and the application's onError gets it
-      const error = new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
-      setup.waiter.reject(error);
-      // On a reconnect the connect() promise has long since resolved, so the
-      // reject above goes nowhere and the application is left with a session
-      // that will never come back. Surface it as an event too.
-      this.emit("fatalError", error);
-      // Disconnect without calling leave since we are not connected
-      this._disconnect(false);
+      // One error object for both connect() and onError; no leave, since the session was never set up
+      this.failSetup(setup, new BandwidthRtcError(fatal.error, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true }));
       return;
     }
     // An established session that hits a socket error is lost, whether or not a close follows
@@ -466,12 +470,7 @@ class Signaling extends EventEmitter {
       return;
     }
     const error = new BandwidthRtcError(`Session setup failed: ${reason}`, { code: BandwidthRtcErrorCode.CONNECT_FAILED, terminal: true });
-    logger.error(error.message);
-    const connectWaiter = this.connectWaiter;
-    this.connectWaiter = undefined;
-    connectWaiter?.reject(error);
-    this.emit("fatalError", error);
-    this._disconnect(true);
+    this.endFailedSetup(this.connectWaiter, error, true);
   }
 
   /** The recovered session's peer connections are both connected: the recovery is complete. */

@@ -621,7 +621,8 @@ describe("Signaling session recovery", () => {
       const expectFailedOnce = () => {
         expect(fatalErrors()).toHaveLength(1);
         expect(fatalErrors()[0]).toMatchObject({ terminal: true, code: BandwidthRtcErrorCode.CONNECT_FAILED });
-        expect(eventNames()).toEqual(["fatalError", "disconnected"]);
+        // Torn down before the application is told, as at the session's end for good
+        expect(eventNames()).toEqual(["disconnected", "fatalError"]);
         expect(gateway.clients).toHaveLength(1);
         expect(signaling.isRecovering).toBe(false);
       };
@@ -680,7 +681,8 @@ describe("Signaling session recovery", () => {
       const expectFailedOnce = (outcome: () => any) => {
         expect(outcome()?.error).toMatchObject({ terminal: true, code: BandwidthRtcErrorCode.CONNECT_FAILED });
         expect(fatalErrors()).toHaveLength(1);
-        expect(eventNames()).toEqual(["fatalError", "disconnected"]);
+        // Torn down before the application is told, as at the session's end for good
+        expect(eventNames()).toEqual(["disconnected", "fatalError"]);
         // The retries stop: the client may not retry, and an open it reported anyway reaches nothing
         expect(gateway.clients).toHaveLength(1);
         expect(gateway.clients[0].autoReconnect).toBe(false);
