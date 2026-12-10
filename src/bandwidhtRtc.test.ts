@@ -36,6 +36,8 @@ jest.mock("./v1/signaling", () => {
     disconnect: jest.fn(),
     requestOutboundConnection: jest.fn(),
     hangupConnection: jest.fn(),
+    setRecoverSessionParams: jest.fn(),
+    isRecovering: false,
   }));
 });
 
